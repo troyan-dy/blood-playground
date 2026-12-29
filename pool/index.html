@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="ru" data-pages>
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0e4753"><base href="../">
+  <link rel="canonical" href="https://troyan-dy.github.io/blood-playground/pool/">
+  <meta name="description" content="Управляйте струёй, поднимайте волны и бросайте мяч. Физика на Blood и WebAssembly.">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="ru_RU">
+  <meta property="og:site_name" content="Blood Playground">
+  <meta property="og:url" content="https://troyan-dy.github.io/blood-playground/pool/">
+  <meta property="og:title" content="AQUA · Интерактивный бассейн">
+  <meta property="og:description" content="Управляйте струёй, поднимайте волны и бросайте мяч. Физика на Blood и WebAssembly.">
+  <meta property="og:image" content="https://troyan-dy.github.io/blood-playground/previews/aqua.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <title>AQUA · Бассейн — Blood Playground</title>
+  <link rel="icon" href="./favicon.svg"><link rel="stylesheet" href="./style.css">
+  <script defer src="./dist/pool.js"></script>
+</head>
+<body class="water">
+  <canvas id="scene" aria-label="Бассейн с интерактивной водой. Нажмите на воду или перетащите мяч."></canvas>
+  <header class="mast">
+    <div id="brand"></div><nav id="nav" aria-label="Демонстрации Blood"></nav>
+    <div class="tools"><button id="perspective" class="ico" data-icon="camera" title="Сменить ракурс" aria-label="Сменить ракурс"></button><button class="ico" data-fullscreen></button></div>
+  </header>
+  <main id="experiment" hidden>
+    <div class="pool-title">
+      <h1>AQUA<span></span></h1>
+      <p>Физика воды</p>
+      <span class="frame-rate" title="Отрисованных кадров в секунду"><b id="fps">—</b> FPS</span>
+    </div>
+    <div id="pool-tools" class="tools">
+      <div class="playback">
+        <label for="timeScale">Скорость</label>
+        <input id="timeScale" type="range" min="0.1" max="2" step="0.05" value="0.5" aria-label="Скорость анимации">
+        <output for="timeScale" id="rateVal">0,5×</output>
+      </div>
+      <button class="ico" id="freeze" data-icon="pause" aria-label="Пауза" title="Пауза"></button>
+      <button class="ico" id="clear" data-icon="reset" title="Сбросить" aria-label="Сбросить"></button>
+      <button class="ico" id="options" data-icon="sliders" aria-label="Параметры" title="Параметры" aria-controls="settings" aria-expanded="false"></button>
+    </div>
+    <aside id="settings" hidden>
+      <h2>Параметры</h2>
+      <label for="flow">Расход струи <output id="flowVal"></output></label>
+      <input id="flow" type="range" min="3" max="40" step="1" value="18">
+      <label for="depth">Глубина <output id="depthVal"></output></label>
+      <input id="depth" type="range" min="0.45" max="2" step="0.05" value="1.4">
+      <label for="damping">Затухание <output id="dampingVal"></output></label>
+      <input id="damping" type="range" min="0" max="3" step="0.05" value="0.85">
+      <label for="breeze">Ветер <output id="breezeVal"></output></label>
+      <input id="breeze" type="range" min="0" max="100" step="1" value="22">
+      <label for="density">Плотность мяча <output id="densityVal"></output></label>
+      <input id="density" type="range" min="100" max="1600" step="10" value="290">
+      <div class="meta"><span>Скорость волны на экране</span><strong id="waveSpeed"></strong></div>
+      <div class="meta"><span>Высота гребня</span><strong id="crest"></strong></div>
+      <div class="meta"><span>Скорость мяча на экране</span><strong id="ballSpeed"></strong></div>
+      <div class="meta"><span>Мяч вытеснил</span><strong id="volume"></strong></div>
+      <div class="meta"><span>Сетка</span><strong>192 × 120</strong></div>
+      <div class="meta"><span>Шаг расчёта</span><strong>1/180 с</strong></div>
+      <button id="removeBall">Убрать мяч</button>
+    </aside>
+    <div class="pool-dock">
+      <div id="poured" hidden><span>В бассейн <b id="poolLitres">0 л</b></span><i></i><span>На настил <b id="deckLitres">0 л</b></span></div>
+      <p class="instruction" id="instruction">Коснитесь воды или потяните и отпустите мяч</p>
+      <div class="dock" role="group" aria-label="Воздействие на воду">
+        <button id="pour" aria-pressed="false" title="Включить струю и удерживать мышь над водой или настилом"><span data-icon="pour"></span>Струя</button>
+        <button id="splash"><span data-icon="drop"></span>Всплеск</button>
+        <button id="swell"><span data-icon="waves"></span>Волна</button>
+        <button id="rain" aria-pressed="false"><span data-icon="rain"></span>Дождь</button>
+        <button id="drop"><span data-icon="ball"></span>Бросить мяч</button>
+      </div>
+    </div>
+    <span id="pauseNote" hidden>На паузе</span>
+  </main>
+  <div id="failure" hidden role="alert"></div>
+</body>
+</html>
