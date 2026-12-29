@@ -1,0 +1,76 @@
+namespace pool
+
+priv fn volume(f: [f32]) -> f64 {
+    let v: f64 = 0.0
+    for i in 0..CELLS { v += f[i].to_f64() }
+    v * DX.to_f64() * DX.to_f64()
+}
+
+test "a half submerged sphere displaces half its volume" {
+    let r: f32 = 0.265
+    assert (submerged(r, r) * 2.0 - submerged(r, 2.0 * r)).abs() < 0.000001
+    assert submerged(r, -1.0) == 0.0
+    assert submerged(r, 2.0) == submerged(r, 2.0 * r)
+}
+
+test "a corner pulse injects no net water even with a clipped footprint" {
+    let grid = Vec.filled<f32>(SIZE, 0.0)
+    poke(mut grid.items.slice_mut(0, SIZE), 4.0, 2.5, 0.25, 0.4)
+    assert grid[CELLS - 1] < -0.05
+    assert volume(grid).abs() < 0.000001
+    let ball = Ball {}
+    for _ in 0..4 {
+        step(mut grid.items.slice_mut(0, SIZE), mut ball, 2.0, 0.5)
+    }
+    assert volume(grid).abs() < 0.000001
+    assert grid[SIZE - 1] == 0.0
+    assert grid[V - 1] == 0.0
+}
+
+test "a still pool stays still and small buffers are rejected" {
+    let grid = Vec.filled<f32>(SIZE, 0.0)
+    let ball = Ball {}
+    step(mut grid.items.slice_mut(0, SIZE), mut ball, 1.4, 0.2)
+    assert volume(grid) == 0.0
+    poke(mut grid.items.slice_mut(0, 12), 0.0, 0.0, 0.1, 0.4)
+    assert volume(grid) == 0.0
+}
+
+test "a resting ball is centred and a pulled ball keeps momentum after release" {
+    let grid = Vec.filled<f32>(SIZE, 0.0)
+    let b = Ball { radius: 0.265, density: 0.5 }
+    for _ in 0..15 { step(mut grid.items.slice_mut(0, SIZE), mut b, 1.4, 0.85) }
+    assert b.x.abs() < 0.00001
+    assert b.z.abs() < 0.00001
+    pull(mut b, 2.0, 0.0)
+    let first = b.vx
+    assert first > 0.0 && first < 2.0
+    step(mut grid.items.slice_mut(0, SIZE), mut b, 1.4, 0.85)
+    assert b.x > 0.0 && b.vx > 0.0
+    assert b.spin_z < 0.0
+    let x = b.x
+    density(mut b, 1.4)
+    assert b.x == x
+    assert b.density == 1.4
+}
+
+test "pouring is ballistic, stops after release and meters both surfaces" {
+    let grid = Vec.filled<f32>(SIZE, 0.0)
+    let board = Vec.filled<f32>(DECK * 2, 0.0)
+    let trail = Vec.filled<f32>(TRAIL, 0.0)
+    let jet = Jet {}
+    let b = Ball {}
+    for i in 0..120 {
+        let q: f32 = if i < 36 { 20.0 } else { 0.0 }
+        let x: f32 = if i < 18 { -1.0 } else { 7.0 }
+        pour(mut grid.items.slice_mut(0, SIZE), mut b, mut jet, mut trail.items.slice_mut(0, TRAIL),
+            mut board.items.slice_mut(0, DECK * 2), x, 0.0, q)
+        if i < FLIGHT { assert jet.basin_l == 0.0 && jet.deck_l == 0.0 }
+    }
+    assert jet.active == 0.0
+    assert jet.basin_l > 0.0 && jet.deck_l > 0.0
+    assert (jet.basin_l + jet.deck_l - 4.0).abs() < 0.0001
+    assert (volume(grid) * 1000.0 - jet.basin_l.to_f64()).abs() < 0.0001
+    let film = spread(mut board.items.slice_mut(0, DECK * 2))
+    assert film > 0.0 && film * 1000.0 < jet.deck_l
+}

@@ -1,0 +1,20 @@
+namespace playground
+
+// GitHub Pages has no socket listener. Run the same http.App in memory,
+// using the library's loopback transport. Only the text console uses this
+// export. The native POST /echo handler still accepts arbitrary bytes.
+@export("pulse_dispatch")
+pub fn preview(post: bool, path: [u8], payload: [u8], mut output: [u8]) -> u32 {
+    if path.len() > 7300 || payload.len() > 8192 { return 0 }
+    let target = std.text.from_utf8_slice(path) ?? return 0
+    let body = std.text.from_utf8_slice(payload) ?? return 0
+    provide { std.sys.MemFs, Site } {
+        let method: http.Method = if post { .Post } else { .Get }
+        let response = http.call(method, target, "", body)
+        let bytes = response.body.as_bytes()
+        if bytes.len() > output.len() || bytes.len() > 65535 { return 0 }
+        for i in 0..bytes.len() { output[i] = bytes[i] }
+        // Keep the response status and exact byte count in a single word.
+        (response.status.to_u32() << 16) | bytes.len().to_u32()
+    }
+}

@@ -1,0 +1,42 @@
+namespace playground
+
+// URL, fixed filename, MIME. No request-derived string ever becomes a path.
+priv fn files() -> Vec<(str, str, str)> {
+    [
+        ("/", "index.html", "text/html; charset=utf-8")
+        ("/game", "index.html", "text/html; charset=utf-8")
+        ("/lab", "lab.html", "text/html; charset=utf-8")
+        ("/pool", "pool.html", "text/html; charset=utf-8")
+        ("/style.css", "style.css", "text/css; charset=utf-8")
+        ("/dist/game.js", "dist/game.js", "text/javascript; charset=utf-8")
+        ("/dist/lab.js", "dist/lab.js", "text/javascript; charset=utf-8")
+        ("/dist/pool.js", "dist/pool.js", "text/javascript; charset=utf-8")
+        ("/ride.wasm", "ride.wasm", "application/wasm")
+        ("/pool.wasm", "pool.wasm", "application/wasm")
+        ("/dist/latin.woff2", "dist/latin.woff2", "font/woff2")
+        ("/dist/cyrillic.woff2", "dist/cyrillic.woff2", "font/woff2")
+        ("/dist/display.woff2", "dist/display.woff2", "font/woff2")
+        ("/assets/sky.png", "assets/sky.png", "image/png")
+        ("/assets/teak.png", "assets/teak.png", "image/png")
+        ("/assets/limestone.png", "assets/limestone.png", "image/png")
+        ("/assets/dusk.png", "assets/dusk.png", "image/png")
+        ("/assets/aurora.png", "assets/aurora.png", "image/png")
+        ("/assets/alps.png", "assets/alps.png", "image/png")
+        ("/assets/cover.png", "assets/cover.png", "image/png")
+        ("/assets/stone.png", "assets/stone.png", "image/png")
+        ("/assets/snow.png", "assets/snow.png", "image/png")
+        ("/assets/firs.png", "assets/firs.png", "image/png")
+        ("/favicon.svg", "favicon.svg", "image/svg+xml")
+        ("/bench.json", "bench.json", "application/json")
+    ]
+}
+
+priv fn asset(id: u32) -> http.Response needs { std.sys.Fs } {
+    let list = files()
+    let .Some(file) = list.get_view(id.to_u64()) else { return http.Response.status(404) }
+    let name = file.1
+    let bytes = std.sys.Fs.read("web/$name") ?? return http.Response.status(404)
+    http.Response.bytes(200, move bytes).with_content_type(file.2)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-cache")
+}

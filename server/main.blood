@@ -1,0 +1,16 @@
+namespace playground
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Site } {
+        let docker = (std.sys.Env.var("PLAYGROUND_DOCKER") ?? "") == "1"
+        let bind = if docker { http.ANY_ADDR } else { http.LOOPBACK }
+        let listener = http.listen_on(bind, 8787)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.sys.Stdio.eprintln("Blood Playground  http://127.0.0.1:8787/  /lab  /pool")
+        let config = http.Config { max_body: 1_048_576, idle_ms: 30_000, read_progress_ms: 5000 }
+        let options = http.ServeOptions { config, max_conns: 1024 }
+        http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+    }
+}

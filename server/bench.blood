@@ -1,0 +1,23 @@
+namespace playground
+
+// Microbenchmarks isolate the arithmetic and allocation costs from HTTP.
+pub fn bench_fib(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 93
+    let result: u64 = 0
+    while b.step() { result = fibonacci(n.black_box()).black_box() }
+    result
+}
+
+pub fn bench_recursive(mut b: std.perf.Bencher) -> u64 {
+    let n: u64 = 30
+    let result: u64 = 0
+    while b.step() { result = recursive(n.black_box()).black_box() }
+    result
+}
+
+pub fn bench_sieve(mut b: std.perf.Bencher) -> u64 {
+    let limit: u64 = 100_000
+    let result: u64 = 0
+    while b.step() { result = count_primes(limit.black_box()).black_box() }
+    result
+}

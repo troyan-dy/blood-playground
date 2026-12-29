@@ -1,0 +1,98 @@
+namespace playground
+
+priv const PING: u32 = 1
+priv const QUERY: u32 = 2
+priv const ECHO: u32 = 3
+priv const FIB: u32 = 4
+priv const RECURSIVE: u32 = 5
+priv const PRIMES: u32 = 6
+priv const HEALTH: u32 = 7
+priv const SEGMENT: u32 = 8
+priv const STATIC: u32 = 100
+
+priv fn query_echo(req: http.Request) -> http.Response {
+    let query = std.text.from_utf8_slice(req.query()) ?? return bad_query()
+    let pairs = http.parse_query_pairs(query) ?? return bad_query()
+    http.Response.ok(http.Form.get_cloned(pairs, "message") ?? "")
+}
+
+priv fn bad_query() -> http.Response {
+    http.Response.error_json(400, "bad_encoding", "Expected a UTF-8 URL")
+}
+
+priv fn path_echo(req: http.Request) -> http.Response {
+    let segment = req.param(0) ?? return bad_query()
+    let message = ""
+    std.url.decode_segment(segment, mut message) ?? return bad_query()
+    http.Response.ok(move message)
+}
+
+priv fn echo_bytes(req: http.Request) -> http.Response {
+    let body = req.body_bytes()
+    let bytes = std.bytes.Bytes.with_capacity(body.len())
+    bytes.push_bytes(body)
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes))
+}
+
+@derive(std.Json)
+priv struct Term {
+    pub n: u64
+    // JSON clients can lose precision above 2^53. Keep every digit.
+    pub value: str
+    pub algorithm: str
+}
+
+@derive(std.Json, Copy)
+priv struct Primes {
+    pub limit: u64
+    pub count: u64
+}
+
+priv fn bad_number(limit: u64) -> http.Response {
+    http.Response.error_json(400, "out_of_range", "Expected an integer in 0..$limit")
+}
+
+priv fn compute(req: http.Request) -> http.Response {
+    let cap: u64 = match req.route_id { RECURSIVE => 32, PRIMES => 1_000_000, _ => 93 }
+    let raw = req.param(0) ?? return bad_number(cap)
+    let n = std.num.parse_u64(raw) ?? return bad_number(cap)
+    if n > cap { return bad_number(cap) }
+    if req.route_id == PRIMES {
+        return http.Response.json(200, Primes { limit: n, count: count_primes(n) })
+    }
+    let slow = req.route_id == RECURSIVE
+    let value = if slow { recursive(n) } else { fibonacci(n) }
+    let algorithm = if slow { "recursive" } else { "iterative" }
+    http.Response.json(200, Term { n, value: "$value", algorithm })
+}
+
+priv layer Site: http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/ping", PING)?
+        b.add(.Get, "/echo", QUERY)?
+        b.add(.Get, "/echo/{message}", SEGMENT)?
+        b.add(.Post, "/echo", ECHO)?
+        b.add(.Get, "/fib/{n}", FIB)?
+        b.add(.Get, "/fib/recursive/{n}", RECURSIVE)?
+        b.add(.Get, "/primes/{limit}", PRIMES)?
+        b.add(.Get, "/health", HEALTH)?
+        let assets = files()
+        for i in 0..assets.len() {
+            b.add(.Get, assets[i].0, STATIC + i.to_u32())?
+        }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            PING => http.Response.ok("pong")
+            QUERY => query_echo(req)
+            SEGMENT => path_echo(req)
+            ECHO => echo_bytes(req)
+            FIB | RECURSIVE | PRIMES => compute(req)
+            HEALTH => http.Response.ok(r#"{"ok":true,"runtime":"Blood","version":"0.0.26"}"#)
+                .with_content_type("application/json")
+            _ => asset(req.route_id - STATIC)
+        }
+    }
+}

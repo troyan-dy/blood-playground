@@ -1,0 +1,46 @@
+namespace firn
+
+// The exhibition run only supplies controls. It cannot change the position,
+// scores or timing rules. Aim slightly inside the next gate, slowing the
+// lateral response near the poles to avoid cutting back into an obstacle.
+priv fn slalom(r: Rider, course: u32) -> f64 {
+    let gate = r.next_gate.to_u32()
+    let last = gate >= gates(course)
+    let target = if last { length(course) } else { gate_s(course, gate) }
+    let inside = if last { 0.0 } else { gate_x(course, gate) - center(course, target) }
+    let dx = inside * 0.87 - (r.x - center(course, r.s))
+    let horizon = ((target - r.s) / r.speed - 0.18).max(0.52)
+    let desired = dx / horizon
+    ((1.48 * desired - 0.48 * r.side) / (r.speed * 0.606)).clamp(-1.0, 1.0)
+}
+
+// At each half turn, check that there is time for the next one before
+// committing. Account for the fall of the terrain as well as gravity.
+priv fn air_control(r: Rider, course: u32) -> f64 {
+    let t = 0.552
+    let s = r.s + t * r.speed
+    let x = r.x + t * r.side + center(course, s) - center(course, r.s)
+    let y = r.y + r.vy * t - 4.905 * t * t
+    let turns = (r.spin / std.f64.PI).abs()
+    if (turns - turns.round()).abs() < 0.018 && y < height(course, x, s) { return 0.0 }
+    if r.spin > 0.0 { -1.0 } else { 1.0 }
+}
+
+@export("firn_demo")
+pub fn demo(mut r: Rider) {
+    let id = r.course.to_u32()
+    let next = r.next_gate.to_u32()
+    if r.air > 0.0 {
+        let turn = air_control(r, id)
+        advance(mut r, turn, GRAB)
+        return
+    }
+    let steer = slalom(r, id)
+    let launch = r.s >= 11.0 && r.s < 12.0
+    let final_jump = next == gates(id) && r.s > length(id) - 48.0 && r.s < length(id) - 45.0
+    // Check speed before the lip so a landing leaves room for the next turn.
+    let gap = nearest_kicker(id, r.s) - r.s
+    let careful = gap > 0.0 && gap < 39.0 && r.speed > 22.5
+    let controls = if launch || final_jump { TUCK | JUMP } else if careful { BRAKE } else { TUCK }
+    advance(mut r, steer, controls)
+}

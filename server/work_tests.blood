@@ -1,0 +1,19 @@
+namespace playground
+
+test "Fibonacci includes the last representable term" {
+    assert fibonacci(0) == 0
+    assert fibonacci(1) == 1
+    assert fibonacci(10) == 55
+    assert fibonacci(93) == 12_200_160_415_121_876_738
+    for n in 0..=20 { assert fibonacci(n) == recursive(n) }
+}
+
+test "odd sieve handles boundaries and perfect squares" {
+    assert count_primes(0) == 0
+    assert count_primes(1) == 0
+    assert count_primes(2) == 1
+    assert count_primes(3) == 2
+    assert count_primes(9) == 4
+    assert count_primes(49) == 15
+    assert count_primes(10_000) == 1229
+}

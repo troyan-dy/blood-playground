@@ -1,0 +1,139 @@
+namespace pool
+
+// Density is relative to water. A zero radius removes the ball.
+@repr(C)
+@derive(Copy)
+pub struct Ball {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub vz: f32 = 0.0
+    pub density: f32 = 0.33
+    pub displaced: f32 = 0.0
+    pub spin_x: f32 = 0.0
+    pub spin_z: f32 = 0.0
+}
+
+@export("pool_ball_size")
+pub fn ball_size() -> u32 { std.mem.size_of<Ball>().to_u32() }
+
+priv fn submerged(r: f32, immersion: f32) -> f32 {
+    let h = immersion.clamp(0.0, 2.0 * r)
+    std.f32.PI * h * h * (r - h / 3.0)
+}
+
+@export("pool_drop")
+pub fn drop(mut f: [f32], mut b: Ball, x: f32, z: f32, density: f32) {
+    if f.len() < SIZE { return }
+    if b.radius > 0.0 {
+        displace(mut f, b.x, b.z, b.radius * 1.9, -b.displaced)
+    }
+    if density <= 0.0 {
+        b = Ball {}
+        return
+    }
+    b = Ball {
+        x: x.clamp(-3.65, 3.65)
+        z: z.clamp(-2.15, 2.15)
+        radius: 0.265
+        y: 1.16
+        density: density.clamp(0.1, 1.85)
+        vx: -0.19 * x
+        vz: -0.19 * z
+    }
+}
+
+// Changing mass should not teleport a floating or sinking ball.
+@export("pool_density")
+pub fn density(mut b: Ball, value: f32) {
+    b.density = value.clamp(0.1, 1.85)
+}
+
+// Called only while held, once per fixed tick. An overdamped spring applies
+// a finite acceleration. Release retains momentum, even between video frames.
+@export("pool_pull")
+pub fn pull(mut b: Ball, x: f32, z: f32) {
+    if b.radius <= 0.0 { return }
+    let dx = x.clamp(b.radius - 4.0, 4.0 - b.radius) - b.x
+    let dz = z.clamp(b.radius - 2.5, 2.5 - b.radius) - b.z
+    let gain = 17.0 / (1.0 + 8.0 * (dx * dx + dz * dz)).sqrt()
+    b.vx += DT * 38.0 * (dx * gain - b.vx)
+    b.vz += DT * 38.0 * (dz * gain - b.vz)
+}
+
+// Sample the staggered grid continuously. The radius keeps all four samples
+// in bounds even at the edge of the contact ring.
+priv fn sample(f: [f32], first: u64, x: f32, z: f32) -> f32 {
+    let ix = x.to_u64()
+    let iz = z.to_u64()
+    let a = x - ix.to_f32()
+    let b = z - iz.to_f32()
+    let k = first + iz * WIDTH + ix
+    let near = f[k] + (f[k + 1] - f[k]) * a
+    let far = f[k + WIDTH] + (f[k + WIDTH + 1] - f[k + WIDTH]) * a
+    near + (far - near) * b
+}
+
+priv fn buoyancy(mut f: [f32], mut b: Ball, depth: f32) {
+    let r = b.radius
+    if r <= 0.0 { return }
+    let i = (b.x + 4.0) / DX - 0.5
+    let j = (b.z + 2.5) / DX - 0.5
+    // Average around the waterline rather than sampling the displaced centre.
+    let left = sample(f, 0, i - 5.0, j)
+    let right = sample(f, 0, i + 5.0, j)
+    let near = sample(f, 0, i, j - 5.0)
+    let far = sample(f, 0, i, j + 5.0)
+    let surface = (left + right + near + far) * 0.25
+    let total = submerged(r, 2.0 * r)
+    let fraction = submerged(r, surface - b.y + r) / total
+    let fluid = fraction / b.density
+    // Buoyancy, added mass and drag vanish on leaving the water, leaving
+    // free fall. The added mass reduces the acceleration on impact.
+    let vertical = GRAVITY * (fluid - 1.0) - fluid * b.vy * (3.85 + 1.06 * b.vy.abs())
+    b.vy += DT * vertical / (1.0 + 0.36 * fluid)
+    // Face-centred flow, a restoring force down the local slope, and
+    // quadratic resistance relative to the moving water.
+    let rx = sample(f, U, i - 0.5, j) - b.vx
+    let rz = sample(f, V, i, j - 0.5) - b.vz
+    let speed = (rx * rx + rz * rz).sqrt()
+    let drag = (0.46 + 0.39 * speed) * fluid
+    let slope = GRAVITY * fluid / (10.0 * DX)
+    let dt = DT / (1.0 + 0.36 * fluid)
+    b.vx += dt * (drag * rx + slope * (left - right) - 0.045 * b.vx)
+    b.vz += dt * (drag * rz + slope * (near - far) - 0.045 * b.vz)
+    b.y += b.vy * DT
+    if b.y < r - depth {
+        b.y = r - depth
+        b.vy = if b.vy < -0.16 { -0.32 * b.vy } else { 0.0 }
+        b.vx *= 0.988
+        b.vz *= 0.988
+    }
+    let nx = b.x + b.vx * DT
+    let nz = b.z + b.vz * DT
+    let x = nx.clamp(r - 4.0, 4.0 - r)
+    let z = nz.clamp(r - 2.5, 2.5 - r)
+    if x != nx {
+        b.vx *= -0.72
+        b.vz *= 0.94
+    }
+    if z != nz {
+        b.vz *= -0.72
+        b.vx *= 0.94
+    }
+    let rolling = if b.y <= r - depth { 1.0 } else { 0.52 }
+    let spin_drag = DT * (0.08 + 4.0 * fraction)
+    b.spin_x += spin_drag * (rolling * b.vz / r - b.spin_x)
+    b.spin_z += spin_drag * (-rolling * b.vx / r - b.spin_z)
+    let next = submerged(r, surface - b.y + r)
+    // Remove the previous footprint, then add the new one. The total
+    // integral equals the current submerged volume, including while moving.
+    displace(mut f, b.x, b.z, r * 1.9, -b.displaced)
+    displace(mut f, x, z, r * 1.9, next)
+    b.x = x
+    b.z = z
+    b.displaced = next
+}

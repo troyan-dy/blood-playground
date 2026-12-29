@@ -1,0 +1,90 @@
+namespace firn
+
+// World coordinates are metres. Positive distance points downhill (-Z in WebGL).
+// Rendering, riding, the exhibition controller and collision all sample these same functions.
+priv fn length(course: u32) -> f64 {
+    match course { 1 => 1740.0, 2 => 2180.0, _ => 1260.0 }
+}
+
+priv fn gates(course: u32) -> u32 {
+    match course { 1 => 21, 2 => 31, _ => 17 }
+}
+
+priv fn center(course: u32, s: f64) -> f64 {
+    let k = course.to_f64()
+    let a = s * (0.008 + 0.0015 * k)
+    16.0 * (a.sin() - 0.35 * (a * 2.45).sin()) + 3.0 * (s * 0.018).sin()
+}
+
+priv fn width(course: u32, s: f64) -> f64 {
+    14.0 - 1.65 * course.to_f64() + 1.35 * (s * 0.032).sin() + 0.7 * (s * 0.017).sin()
+}
+
+priv fn gate_s(course: u32, index: u32) -> f64 {
+    let interval = (length(course) - 102.0) / (gates(course) - 1).to_f64()
+    42.0 + index.to_f64() * interval
+}
+
+priv fn gate_x(course: u32, index: u32) -> f64 {
+    let s = gate_s(course, index)
+    if index == 0 { return center(course, s) }
+    let dir = if index % 2 == 0 { -1.0 } else { 1.0 }
+    let offset = 4.65 + 1.25 * (index.to_f64() * 1.79).sin() + 0.4 * course.to_f64()
+    center(course, s) + dir * offset
+}
+
+priv fn gate_radius(course: u32) -> f64 { 3.95 - 0.58 * course.to_f64() }
+
+// Rollers between gate pairs. A take-off is an eight-metre parabola,
+// with a short rounded back slope for riders crossing it sideways.
+priv fn kickers(course: u32) -> u32 {
+    match course { 1 => 8, 2 => 7, _ => 4 }
+}
+
+priv fn kicker_s(course: u32, index: u32) -> f64 {
+    146.0 + index.to_f64() * (length(course) - 300.0) / (kickers(course) - 1).to_f64()
+}
+
+priv fn nearest_kicker(course: u32, s: f64) -> f64 {
+    let interval = (length(course) - 300.0) / (kickers(course) - 1).to_f64()
+    let index = ((s - 146.0) / interval).round().clamp(0.0, (kickers(course) - 1).to_f64())
+    146.0 + index * interval
+}
+
+priv fn kicker_profile(course: u32, off: f64, dist: f64) -> f64 {
+    if dist < -8.0 || dist > 5.0 || off.abs() > 5.6 { return 0.0 }
+    let h = if course == 1 { 2.05 } else { 1.52 }
+    let taper = 1.0 - std.f64.smoothstep(3.2, 5.6, off.abs())
+    let t = if dist < 0.0 { 1.0 + dist / 8.0 } else { 1.0 - dist / 5.0 }
+    h * taper * t * t
+}
+
+priv fn base(course: u32, s: f64) -> f64 {
+    let pitch = 0.246 + course.to_f64() * 0.036
+    -pitch * s + 1.65 * (s * 0.043).sin() + 2.7 * (s * 0.018).sin()
+        + 0.48 * (s * 0.087).sin()
+}
+
+priv fn height(course: u32, x: f64, s: f64) -> f64 {
+    let off = x - center(course, s)
+    let side = off.abs()
+    let berm = (side - width(course, s) + 2.0).max(0.0)
+    let natural = std.f64.smoothstep(9.0, 46.0, side)
+    let ridge = 3.8 * (x * 0.168 + s * 0.019).sin() + 4.0 * (s * 0.074).sin()
+        + 1.3 * (s * 0.21 + x * 0.15).sin()
+    let camber = 0.035 * off * (s * 0.057).sin() + 0.065 * (0.38 * x + 0.22 * s).sin()
+    let snow = 0.06 * (x * 0.69 - s * 0.21).cos() + 0.024 * (s * 0.53 + x * 0.27).sin()
+    base(course, s) + camber + snow + berm * berm.min(8.0) * 0.034
+        + natural * ridge + kicker_profile(course, off, s - nearest_kicker(course, s))
+}
+
+// A single, clearly marked rock or fir on the outside of selected turns.
+priv fn hazard_s(course: u32, index: u32) -> f64 {
+    gate_s(course, index) + 21.0
+}
+
+priv fn hazard_x(course: u32, index: u32) -> f64 {
+    let s = hazard_s(course, index)
+    let dir = if index % 2 == 0 { 1.0 } else { -1.0 }
+    center(course, s) + dir * (width(course, s) - 4.1)
+}

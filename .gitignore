@@ -2,3 +2,9 @@
 /playground
 *.o
 /blood-*.tar.gz
+/.local/
+/node_modules/
+/web/ride.wasm
+/web/pool.wasm
+/web/dist/
+/dist/

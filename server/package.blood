@@ -1,0 +1,9 @@
+Package {
+    name: "playground"
+    version: "1.0.0"
+    entry: "playground.main"
+    ffi: Ffi { symbols: ["pulse_dispatch"] }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

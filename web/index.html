@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10263e">
+  <title>FIRN · Сноуборд — Blood Playground</title>
+  <link rel="icon" href="/favicon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/dist/game.js"></script>
+</head>
+<body class="game">
+  <canvas id="scene" aria-label="Трёхмерная трасса сноуборда"></canvas>
+  <main id="menu">
+    <div id="cover"></div>
+    <div id="flakes" aria-hidden="true"></div>
+    <header class="mast">
+      <div id="brand"></div><nav id="nav" aria-label="Демонстрации Blood"></nav>
+      <div class="tools"><button class="ico sound"></button><button class="ico" data-fullscreen></button></div>
+    </header>
+    <section class="title-group">
+      <div class="eyebrow"><i></i> ALPINE SNOWBOARDING</div>
+      <h1>FIRN<span></span></h1>
+      <div class="course-picker">
+        <button class="ico" id="prev" title="Предыдущая трасса" aria-label="Предыдущая трасса" data-icon="left"></button>
+        <div class="course" aria-live="polite">
+          <div class="course-title"><span id="difficulty"></span><strong id="courseName"></strong></div>
+          <div id="courseData"></div>
+        </div>
+        <button class="ico" id="next" title="Следующая трасса" aria-label="Следующая трасса" data-icon="right"></button>
+      </div>
+      <div class="menu-buttons">
+        <button class="primary" id="start" disabled><span data-icon="play"></span><span id="startText">Загрузка…</span><span class="arr" data-icon="arrow"></span></button>
+        <button id="help" class="secondary" aria-label="Управление"><span data-icon="keys"></span>Управление</button>
+      </div>
+      <div class="reel">
+        <button id="demo" disabled><span data-icon="camera"></span>Демо-заезд</button>
+        <div class="record" id="courseRecord"></div>
+      </div>
+    </section>
+    <footer class="hero-footer">
+      <div id="courseDots"></div><span class="divider"></span><span id="courseIndex">01 / 03</span>
+      <span class="signature">BLOOD <b>×</b> WEBASSEMBLY</span>
+    </footer>
+  </main>
+
+  <div id="hud" hidden>
+    <div class="race-top">
+      <div class="race-info"><span id="raceCourse"></span><div><span data-icon="clock"></span><strong id="elapsed">00:00.00</strong></div></div>
+      <div id="progress"><div id="bar"></div><span id="distance"></span></div>
+      <div class="tools">
+        <button class="ico" id="camera" data-icon="camera" aria-label="Сменить камеру" title="Сменить камеру · C"></button>
+        <button class="ico sound"></button><button class="ico" data-fullscreen></button>
+        <button class="ico" id="pause" data-icon="pause" aria-label="Пауза" title="Пауза · Esc"></button>
+      </div>
+    </div>
+    <div class="race-bottom">
+      <div class="speed-box"><strong id="speed">0</strong><span>км/ч</span><div><i id="rpm"></i></div></div>
+      <div class="race-score"><span><span data-icon="flag"></span><span id="gates"></span></span><strong id="score">0</strong><small>ОЧКИ</small></div>
+    </div>
+    <div id="demoBadge" hidden>ДЕМО-ЗАЕЗД</div>
+    <div id="toasts"></div><div id="trick"></div>
+    <div class="race-tip" id="tip"></div>
+    <div id="impact"></div>
+    <div id="touch">
+      <div><button data-key="ArrowLeft" data-icon="left" aria-label="Налево"></button><button data-key="ArrowRight" data-icon="right" aria-label="Направо"></button></div>
+      <div><button data-key="ArrowDown">Тормоз</button><button data-key="ArrowUp">Разгон</button><button data-key="Space">Прыжок</button></div>
+    </div>
+  </div>
+  <dialog id="panel">
+    <button class="ico" id="dismiss" data-icon="close" title="Закрыть" aria-label="Закрыть"></button>
+    <div class="eyebrow"><i></i><span id="panelBadge"></span></div>
+    <h2 id="panelTitle"></h2>
+    <div id="panelBody"></div>
+    <div class="panel-row">
+      <button class="primary" id="resume"></button><button class="secondary" id="retry">Заново</button>
+      <button class="secondary" id="exit">В меню</button>
+    </div>
+  </dialog>
+  <div id="failure" hidden role="alert"></div>
+</body>
+</html>

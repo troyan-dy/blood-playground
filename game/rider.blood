@@ -1,0 +1,203 @@
+namespace firn
+
+// All fields on this flat ABI are doubles. The browser owns one record per
+// rider. The bundler derives field offsets from this declaration.
+@repr(C)
+pub struct Rider {
+    pub course: f64 = 0.0
+    pub s: f64 = 0.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub speed: f64 = 5.0
+    pub side: f64 = 0.0
+    pub edge: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub air: f64 = 0.0
+    pub clearance: f64 = 0.0
+    pub spin: f64 = 0.0
+    pub stance: f64 = 1.0
+    pub correction: f64 = 0.0
+    pub grab: f64 = 0.0
+    pub cooldown: f64 = 0.0
+    pub stun: f64 = 0.0
+    pub time: f64 = 0.0
+    pub score: f64 = 0.0
+    pub combo: f64 = 0.0
+    pub passed: f64 = 0.0
+    pub next_gate: f64 = 0.0
+    pub best_air: f64 = 0.0
+    pub top_speed: f64 = 0.0
+    pub last_trick: f64 = 0.0
+    pub last_score: f64 = 0.0
+    pub events: f64 = 0.0
+    pub finished: f64 = 0.0
+    pub falls: f64 = 0.0
+    pub tuck: f64 = 0.0
+    pub brake: f64 = 0.0
+}
+
+priv const DT: f64 = 1.0 / 120.0
+priv const TUCK: u32 = 1
+priv const BRAKE: u32 = 2
+priv const JUMP: u32 = 4
+priv const GRAB: u32 = 8
+
+@export("firn_size")
+pub fn size() -> u32 { std.mem.size_of<Rider>().to_u32() }
+
+@export("firn_start")
+pub fn start(mut r: Rider, course: u32) {
+    let id = std.num.min(course, 2)
+    r = Rider { course: id.to_f64(), y: height(id, 0.0, 0.0) }
+}
+
+priv fn event(mut r: Rider, code: u32) {
+    r.events = (r.events.to_u32() | code).to_f64()
+}
+
+priv fn crash(mut r: Rider) {
+    if r.stun > 0.0 { return }
+    r.stun = 1.05
+    r.speed *= 0.38
+    r.side *= -0.15
+    r.combo = 0.0
+    r.falls += 1.0
+    event(mut r, 16)
+}
+
+priv fn land(mut r: Rider) {
+    r.best_air = r.best_air.max(r.air)
+    let half_turns = (r.spin / std.f64.PI).round()
+    r.correction = r.spin - half_turns * std.f64.PI
+    if half_turns.abs().to_u32() % 2 == 1 { r.stance = -r.stance }
+    let miss = r.correction.abs()
+    if miss > 1.11 {
+        crash(mut r)
+    } else {
+        r.last_trick = half_turns.abs() * 180.0
+        let bonus = if r.grab > 0.21 { 155.0 } else { 0.0 }
+        r.last_score = (r.air * 65.0 + half_turns.abs() * 180.0 + bonus).round()
+        r.score += r.last_score
+        event(mut r, if bonus > 0.0 { 40 } else { 8 })
+    }
+    r.spin = 0.0
+    r.grab = 0.0
+    r.vy = 0.0
+    r.air = 0.0
+    r.clearance = 0.0
+    r.cooldown = 0.18
+}
+
+priv fn gates_and_hazards(mut r: Rider, course: u32, last_s: f64) {
+    let i = r.next_gate.to_u32()
+    if i < gates(course) && r.s >= gate_s(course, i) {
+        r.next_gate += 1.0
+        if (r.x - gate_x(course, i)).abs() <= gate_radius(course) {
+            r.passed += 1.0
+            r.combo += 1.0
+            r.last_score = 100.0 + 25.0 * (r.combo - 1.0).min(8.0)
+            r.score += r.last_score
+            event(mut r, 1)
+        } else {
+            r.combo = 0.0
+            event(mut r, 2)
+        }
+    }
+    if i > 0 {
+        let marker = hazard_s(course, i - 1)
+        if last_s < marker && r.s >= marker && (r.x - hazard_x(course, i - 1)).abs() < 1.05 {
+            if i % 2 == 0 || r.clearance < 1.05 { crash(mut r) }
+        }
+    }
+}
+
+priv fn ground_control(mut r: Rider, turn: f64, buttons: u32, course: u32) {
+    let free = r.stun <= 0.0
+    let crouch = if buttons & TUCK != 0 && free { 1.0 } else { 0.0 }
+    let slow = if buttons & BRAKE != 0 && free { 1.0 } else { 0.0 }
+    r.tuck += (crouch - r.tuck) * DT * 7.0
+    r.brake += (slow - r.brake) * DT * 9.0
+    let aim = if free { turn } else { 0.0 }
+    r.edge += (aim - r.edge) * DT * 10.0
+    let angle = (base(course, r.s - 0.5) - base(course, r.s + 0.5)).atan()
+    let offset = r.x - center(course, r.s)
+    let powder = (offset.abs() - width(course, r.s) + 1.0).clamp(0.0, 2.5)
+    let drive = 9.81 * angle.sin() + 0.72 + r.tuck * 0.78
+    let drag = (0.0062 - 0.0021 * r.tuck) * r.speed * r.speed
+    let loss = 1.18 * r.edge.abs() + 12.0 * r.brake + powder * 3.6
+    r.speed = (r.speed + (drive - drag - loss) * DT).clamp(3.2, 35.0)
+    let target = r.edge * r.speed * (0.66 - r.tuck * 0.09)
+    r.side += (target - r.side) * DT * 5.8
+}
+
+priv fn vertical(mut r: Rider, turn: f64, buttons: u32, course: u32, last_s: f64) {
+    let ground = height(course, r.x, r.s)
+    let lip = nearest_kicker(course, r.s)
+    let launch = last_s < lip && r.s >= lip && (r.x - center(course, lip)).abs() < 4.55
+    let jump = buttons & JUMP != 0 && r.cooldown <= 0.0
+    if r.air == 0.0 && r.stun <= 0.0 && (launch || jump) {
+        let kick = if launch { (r.speed * 0.37).clamp(4.0, 9.6) } else { 4.5 }
+        let slope = base(course, r.s + 0.5) - base(course, r.s - 0.5)
+        r.vy = kick + slope * r.speed
+        r.air = DT
+        event(mut r, 4)
+    }
+    if r.air > 0.0 {
+        r.air += DT
+        r.vy -= 9.81 * DT
+        r.y += r.vy * DT
+        r.clearance = (r.y - ground).max(0.0)
+        if buttons & GRAB != 0 { r.grab += DT }
+        r.spin -= turn * 6.05 * DT
+        if r.y <= ground && r.air > 0.065 { land(mut r) }
+        r.y = r.y.max(ground)
+        r.pitch += ((r.vy / r.speed).atan() - r.pitch) * DT * 3.9
+    }
+    if r.air == 0.0 {
+        r.y = ground
+        let incline = height(course, r.x, r.s + 0.5) - height(course, r.x, r.s - 0.5)
+        r.pitch += (incline.atan() - r.pitch) * DT * 15.0
+    }
+}
+
+// Both the player and the exhibition rider take the same 1/120 s tick.
+@export("firn_step")
+pub fn step(mut r: Rider, steering: f64, buttons: u32) {
+    advance(mut r, steering, buttons)
+}
+
+priv fn advance(mut r: Rider, steering: f64, buttons: u32) {
+    r.events = 0.0
+    if r.finished > 0.0 { return }
+    let course = r.course.to_u32()
+    let turn = steering.clamp(-1.0, 1.0)
+    let last_s = r.s
+    r.time += DT
+    r.correction *= 1.0 - DT * 14.0
+    r.stun = (r.stun - DT).max(0.0)
+    r.cooldown = (r.cooldown - DT).max(0.0)
+    if r.air == 0.0 { ground_control(mut r, turn, buttons, course) }
+    r.top_speed = r.top_speed.max(r.speed)
+    r.s = (last_s + r.speed * DT).min(length(course))
+    let shift = center(course, r.s) - center(course, last_s)
+    let before = r.x
+    r.x += r.side * DT + shift
+    let offset = r.x - center(course, r.s)
+    let bound = width(course, r.s) + 1.1
+    if offset.abs() > bound {
+        let direction = offset.signum()
+        r.x = center(course, r.s) + direction * bound
+        r.side = -direction * 3.7
+        r.speed *= 0.91
+    }
+    let heading = (r.x - before).atan2(r.s - last_s)
+    r.yaw += (heading - r.yaw) * DT * 11.0
+    vertical(mut r, turn, buttons, course, last_s)
+    gates_and_hazards(mut r, course, last_s)
+    if r.s >= length(course) {
+        r.finished = 1.0
+        event(mut r, 64)
+    }
+}

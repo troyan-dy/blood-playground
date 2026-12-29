@@ -1,0 +1,132 @@
+namespace pool
+
+// Staggered finite-volume discretisation of linear shallow water.
+// h lives at cell centres. u and v are the right and far face velocities.
+// 8 x 5 metres, no flux at the rim. dt/dx * sqrt(g * 2.0) = 0.591 < 1/sqrt(2).
+priv const WIDTH: u64 = 192
+priv const HEIGHT: u64 = 120
+priv const CELLS: u64 = WIDTH * HEIGHT
+priv const DX: f32 = 1.0 / 24.0
+priv const DT: f32 = 1.0 / 180.0
+priv const GRAVITY: f32 = 9.81
+priv const PRESSURE: u64 = CELLS
+priv const U: u64 = 2 * CELLS
+priv const V: u64 = 3 * CELLS
+priv const SIZE: u64 = 4 * CELLS
+
+@export("pool_cells")
+pub fn cells() -> u32 { CELLS.to_u32() }
+
+@export("pool_width")
+pub fn width() -> u32 { WIDTH.to_u32() }
+
+@export("pool_size")
+pub fn size() -> u32 { SIZE.to_u32() }
+
+priv fn waves(mut f: [f32], depth: f32, damping: f32) {
+    let drag = 1.0 - damping * DT
+    let pressure = GRAVITY * DT / DX
+    // A small conservative stencil damps grid-scale ripples much more than
+    // long waves. Ghost cells mirror their neighbours at the four walls.
+    // Keep an untouched surface for the whole pass to avoid a directional bias.
+    for z in 0..HEIGHT {
+        let start = z * WIDTH
+        let end = start + WIDTH
+        for i in start..end {
+            let h = f[i]
+            let left = if i == start { h } else { f[i - 1] }
+            let right = if i + 1 == end { h } else { f[i + 1] }
+            let near = if z == 0 { h } else { f[i - WIDTH] }
+            let far = if z + 1 == HEIGHT { h } else { f[i + WIDTH] }
+            let lap = (left - h) + (right - h) + (near - h) + (far - h)
+            f[PRESSURE + i] = h + 0.10 * lap
+        }
+    }
+    for z in 0..HEIGHT {
+        let start = z * WIDTH
+        for i in start..start + WIDTH - 1 {
+            f[U + i] = drag * f[U + i] + pressure * (f[PRESSURE + i] - f[PRESSURE + i + 1])
+        }
+    }
+    for i in 0..CELLS - WIDTH {
+        f[V + i] = drag * f[V + i] + pressure * (f[PRESSURE + i] - f[PRESSURE + i + WIDTH])
+    }
+    let flux = depth * DT / DX
+    for z in 0..HEIGHT {
+        let start = z * WIDTH
+        for i in start..start + WIDTH {
+            let left = if i == start { 0.0 } else { f[U + i - 1] }
+            let near = if z == 0 { 0.0 } else { f[V + i - WIDTH] }
+            let smoothing = 0.12 * (f[PRESSURE + i] - f[i])
+            f[i] += flux * (left - f[U + i] + near - f[V + i]) + smoothing
+        }
+    }
+}
+
+// Apply a compact, volume-normalised source. The discrete normalisation
+// also works at walls and corners where the support is clipped.
+priv fn displace(mut f: [f32], x: f32, z: f32, radius: f32, volume: f32) {
+    if volume == 0.0 { return }
+    let cx = (x + 4.0) / DX - 0.5
+    let cz = (z + 2.5) / DX - 0.5
+    let r = radius / DX
+    let x0 = (cx - r).to_u64()
+    let x1 = std.num.min((cx + r + 1.0).to_u64(), WIDTH)
+    let z0 = (cz - r).to_u64()
+    let z1 = std.num.min((cz + r + 1.0).to_u64(), HEIGHT)
+    let inverse = 1.0 / (r * r)
+    let sum: f32 = 0.0
+    for j in z0..z1 {
+        let dz = cz - j.to_f32()
+        for i in x0..x1 {
+            let dx = cx - i.to_f32()
+            let t = (1.0 - (dx * dx + dz * dz) * inverse).max(0.0)
+            sum += t * t
+        }
+    }
+    if sum <= 0.0 { return }
+    let scale = volume / (sum * DX * DX)
+    for j in z0..z1 {
+        let dz = cz - j.to_f32()
+        for i in x0..x1 {
+            let dx = cx - i.to_f32()
+            let t = (1.0 - (dx * dx + dz * dz) * inverse).max(0.0)
+            f[j * WIDTH + i] += t * t * scale
+        }
+    }
+}
+
+// A fingertip pushes down a narrow column and lifts a broader ring.
+// The two integrals cancel, even when the finger is on the pool edge.
+@export("pool_poke")
+pub fn poke(mut f: [f32], x: f32, z: f32, radius: f32, strength: f32) {
+    if f.len() < SIZE { return }
+    let r = radius.clamp(0.065, 0.65)
+    let dx = x.clamp(-4.0, 4.0)
+    let dz = z.clamp(-2.5, 2.5)
+    let volume = strength.clamp(-0.45, 0.45) * r * r
+    displace(mut f, dx, dz, r, -volume)
+    displace(mut f, dx, dz, r * 2.25, volume)
+}
+
+// Two equal and opposite sheets form a travelling front with zero mean.
+@export("pool_swell")
+pub fn swell(mut f: [f32], strength: f32) {
+    if f.len() < SIZE { return }
+    for z in 0..HEIGHT {
+        for x in 0..20 {
+            let t = (x.to_f32() + 0.5) / 20.0
+            let amount = strength.clamp(-0.25, 0.25) * (std.f32.PI * t).sin()
+            f[z * WIDTH + x] += amount
+            f[z * WIDTH + 20 + x] -= amount
+        }
+    }
+}
+
+@export("pool_step")
+pub fn step(mut f: [f32], mut ball: Ball, depth: f32, damping: f32) {
+    if f.len() < SIZE { return }
+    let d = depth.clamp(0.45, 2.0)
+    buoyancy(mut f, mut ball, d)
+    waves(mut f, d, damping.clamp(0.0, 5.0))
+}

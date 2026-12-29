@@ -1,0 +1,83 @@
+namespace firn
+
+test "rider starts at rest on the snow, steers and brakes" {
+    let r = Rider {}
+    start(mut r, 0)
+    assert r.y == height(0, r.x, r.s)
+    for _ in 0..300 { step(mut r, 0.0, TUCK) }
+    let fast = r.speed
+    for _ in 0..85 { step(mut r, 1.0, BRAKE) }
+    assert r.speed < fast
+    assert r.x > center(0, r.s) + 1.0
+}
+
+test "ollie awards a grab exactly once on landing" {
+    let r = Rider {}
+    start(mut r, 0)
+    step(mut r, 0.0, JUMP)
+    assert r.air > 0.0
+    assert r.events == 4.0
+    for _ in 0..200 { step(mut r, 0.0, GRAB) }
+    assert r.air == 0.0
+    assert r.y == height(0, r.x, r.s)
+    assert r.score == r.last_score
+    assert r.score > 170.0
+    assert r.falls == 0.0
+}
+
+test "gate contact, missed gates and hazards are distinct events" {
+    let r = Rider {}
+    start(mut r, 0)
+    r.s = gate_s(0, 0)
+    r.x = gate_x(0, 0)
+    gates_and_hazards(mut r, 0, 41.0)
+    assert r.passed == 1.0
+    assert r.score == 100.0
+    r.s = hazard_s(0, 0)
+    r.x = hazard_x(0, 0)
+    gates_and_hazards(mut r, 0, 62.9)
+    assert r.falls == 1.0
+    r.s = gate_s(0, 1)
+    r.x = gate_x(0, 1) - 6.0
+    gates_and_hazards(mut r, 0, r.s - 0.1)
+    assert r.passed == 1.0
+    assert r.next_gate == 2.0
+    assert r.combo == 0.0
+}
+
+test "all runs reach a stable finish and pass their first gate" {
+    for number in 0..3 {
+        let r = Rider {}
+        let course = number.to_u32()
+        start(mut r, course)
+        for _ in 0..18000 {
+            step(mut r, 0.0, TUCK)
+            if r.finished > 0.0 { break }
+        }
+        assert r.finished == 1.0
+        assert r.s == length(course)
+        assert r.next_gate == gates(course).to_f64()
+        assert r.passed >= 1.0
+        assert r.best_air > 0.45
+        assert r.top_speed <= 35.0
+        let elapsed = r.time
+        step(mut r, 0.0, 0)
+        assert elapsed == r.time
+    }
+}
+
+test "the exhibition controller clears every gate using normal physics" {
+    for number in 0..3 {
+        let r = Rider {}
+        let id = number.to_u32()
+        start(mut r, id)
+        for _ in 0..15000 {
+            demo(mut r)
+            if r.finished > 0.0 { break }
+        }
+        assert r.finished == 1.0
+        assert r.falls == 0.0
+        assert r.passed == gates(id).to_f64()
+        assert r.best_air > 0.9
+    }
+}

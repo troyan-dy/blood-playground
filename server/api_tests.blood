@@ -1,0 +1,49 @@
+namespace playground
+
+priv fn as_text(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "echo preserves UTF-8, plus and arbitrary bytes" {
+    provide { std.sys.MemFs, Site } {
+        assert as_text(http.call(.Get, "/ping")) == "pong"
+        assert as_text(http.call(.Get, "/echo?message=%D0%94+%2B+X")) == "Д + X"
+        assert as_text(http.call(.Get, "/echo/a+b%20c")) == "a+b c"
+        assert as_text(http.call(.Post, "/echo", "", "Кант\n0")) == "Кант\n0"
+        assert http.call(.Post, "/echo").body.len() == 0
+    }
+}
+
+test "CPU endpoints produce exact results and reject excessive work" {
+    provide { std.sys.MemFs, Site } {
+        assert as_text(http.call(.Get, "/fib/93")).contains("12200160415121876738")
+        assert as_text(http.call(.Get, "/fib/recursive/10")).contains("55")
+        assert as_text(http.call(.Get, "/primes/100")).contains(r#""count":25"#)
+        for url in ["/fib/-1", "/fib/94", "/fib/recursive/33", "/fib/100000000000000000000", "/primes/1000001", "/primes/abc"] {
+            assert http.call(.Get, url).status == 400
+        }
+    }
+}
+
+test "router distinguishes unknown paths and unsupported methods" {
+    provide { std.sys.MemFs, Site } {
+        assert http.call(.Get, "/package.lock").status == 404
+        assert http.call(.Post, "/ping").status == 405
+        std.sys.Fs.make_dir_all("web")?
+        std.sys.write_text("web/index.html", "home")?
+        assert as_text(http.call(.Get, "/")) == "home"
+    }
+}
+
+test "static-site adapter sends requests through the same HTTP handlers" {
+    let output = Vec.filled<u8>(1024, 0)
+    let reply = preview(false, "/fib/10", "", mut output.items.slice_mut(0, 1024))
+    assert reply >> 16 == 200
+    let n = (reply & 65535).to_u64()
+    assert std.text.from_utf8_slice(output.view_of()[0..n])?.contains("55")
+    let echoed = preview(true, "/echo", "snow", mut output.items.slice_mut(0, 1024))
+    assert echoed == (200 << 16) + 4
+    assert std.text.from_utf8_slice(output.view_of()[0..4])? == "snow"
+    let limited = preview(false, "/fib/94", "", mut output.items.slice_mut(0, 1024))
+    assert limited >> 16 == 400
+}

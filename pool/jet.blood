@@ -1,0 +1,124 @@
+namespace pool
+
+// Each tick emits a parcel at a fixed height. Once it leaves the nozzle it
+// cannot be steered. The trail is ordered from the newest to the oldest.
+// A parcel contains x, y, z, litres/second and the elevation at its target.
+priv const FLIGHT: u64 = 54
+priv const STRIDE: u64 = 5
+priv const TRAIL: u64 = STRIDE * FLIGHT
+
+@repr(C)
+@derive(Copy)
+pub struct Jet {
+    pub aim_x: f32 = 0.0
+    pub aim_z: f32 = 0.0
+    pub hit_x: f32 = 0.0
+    pub hit_y: f32 = 0.0
+    pub hit_z: f32 = 0.0
+    pub impact: f32 = 0.0
+    pub basin_l: f32 = 0.0
+    pub deck_l: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub active: f32 = 0.0
+}
+
+@export("pool_jet_size")
+pub fn jet_size() -> u32 { std.mem.size_of<Jet>().to_u32() }
+
+@export("pool_trail_size")
+pub fn trail_size() -> u32 { TRAIL.to_u32() }
+
+priv fn strike(mut f: [f32], mut b: Ball, mut deck: [f32], mut jet: Jet,
+    x: f32, z: f32, y: f32, rate: f32, contact: bool) {
+    let litres = rate * DT
+    let volume = litres * 0.001
+    jet.hit_x = x
+    jet.hit_y = y
+    jet.hit_z = z
+    jet.impact += rate
+    if deck_height(x, z) > 0.0 {
+        wet(mut deck, x, z, volume)
+        jet.deck_l += litres
+        return
+    }
+    if contact {
+        // The intercepted mass transfers downward momentum and pushes an
+        // off-centre ball sideways. Limit speed when the sphere is light.
+        let mass = b.density * 1000.0 * submerged(b.radius, 2.0 * b.radius)
+        let impulse = litres * 8.6 / mass
+        b.vy = (b.vy - impulse).max(-6.0)
+        b.vx = (b.vx + (b.x - x) / b.radius * impulse).clamp(-6.0, 6.0)
+        b.vz = (b.vz + (b.z - z) / b.radius * impulse).clamp(-6.0, 6.0)
+    }
+    // A skimmer drains excess inflow above 11 cm of added mean depth.
+    // The local depression and the surrounding ridge are volume-neutral.
+    let net = litres.min((4400.0 - jet.basin_l).max(0.0)) * 0.001
+    jet.basin_l += litres
+    // A turbulent jet varies in pressure, never in the metered volume.
+    let pulse = 3.2 + 2.4 * jet.phase.sin() + 0.58 * (jet.phase * 2.0).sin()
+    let impulse = volume * (if contact { 0.36 } else { pulse })
+    displace(mut f, x, z, 0.224, -impulse)
+    displace(mut f, x, z, 0.46, impulse + net)
+}
+
+@export("pool_pour")
+pub fn pour(mut f: [f32], mut b: Ball, mut jet: Jet, mut trail: [f32], mut deck: [f32],
+    target_x: f32, target_z: f32, litres_per_second: f32) {
+    if f.len() < SIZE || trail.len() < TRAIL || deck.len() < DECK * 2 { return }
+    let rate = litres_per_second.clamp(0.0, 40.0)
+    jet.impact = 0.0
+    if rate == 0.0 && jet.active == 0.0 { return }
+    jet.phase += std.f32.TAU * 3.7 * DT
+    if jet.phase >= std.f32.TAU { jet.phase -= std.f32.TAU }
+    let duration = FLIGHT.to_f32() * DT
+    let remaining: u64 = 0
+    let slot = FLIGHT
+    while slot > 0 {
+        let k = slot * STRIDE
+        let previous = k - STRIDE
+        let q = trail[previous + 3]
+        if k < TRAIL { trail[k + 3] = 0.0 }
+        if q > 0.0 {
+            let t = slot.to_f32() * DT
+            let alpha = slot.to_f32() / FLIGHT.to_f32()
+            let x = trail[previous] + 0.009
+            let z = trail[previous + 2] + 0.016
+            let elevation = trail[previous + 4]
+            let y = 2.45 * (1.0 - alpha) + elevation * alpha + 0.5 * GRAVITY * t * (duration - t)
+            let floor = deck_height(x, z)
+            let surface = if floor > 0.0 { floor } else {
+                let i = ((x + 4.0) / DX).to_u64()
+                let j = ((z + 2.5) / DX).to_u64()
+                f[std.num.min(j, HEIGHT - 1) * WIDTH + std.num.min(i, WIDTH - 1)]
+            }
+            let dx = x - b.x
+            let dy = y - b.y
+            let dz = z - b.z
+            let contact = b.radius > 0.0 && y > surface && dx * dx + dy * dy + dz * dz < b.radius * b.radius
+            if contact || y <= surface || slot == FLIGHT {
+                let hit = if contact { y } else { surface }
+                strike(mut f, mut b, mut deck, mut jet, x, z, hit, q, contact)
+            } else {
+                trail[k] = x
+                trail[k + 1] = y
+                trail[k + 2] = z
+                trail[k + 3] = q
+                trail[k + 4] = elevation
+                remaining += 1
+            }
+        }
+        slot -= 1
+    }
+    if rate > 0.0 {
+        let blend: f32 = if trail[3] > 0.0 { 0.17 } else { 1.0 }
+        jet.aim_x += (target_x.clamp(-24.9, 24.9) - jet.aim_x) * blend
+        jet.aim_z += (target_z.clamp(-19.9, 19.9) - jet.aim_z) * blend
+        trail[0] = jet.aim_x - 0.009 * FLIGHT.to_f32()
+        trail[1] = 2.45
+        trail[2] = jet.aim_z - 0.016 * FLIGHT.to_f32()
+        trail[4] = deck_height(jet.aim_x, jet.aim_z)
+        remaining += 1
+    }
+    trail[3] = rate
+    jet.active = remaining.to_f32()
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "pool"
+    version: "1.0.0"
+    caps: []
+    ffi: Ffi { symbols: ["pool_*"] }
+}

@@ -1,0 +1,95 @@
+namespace pool
+
+// A thin layer on a 50 m x 40 m terrace with 12.5 cm cells. The first
+// plane is uploaded to WebGL as water depth in metres. The second plane
+// collects fluxes so that spreading is independent of traversal order.
+priv const DECK_W: u64 = 400
+priv const DECK_H: u64 = 320
+priv const DECK: u64 = DECK_W * DECK_H
+priv const DECK_DX: f32 = 0.125
+
+@export("pool_deck_width")
+pub fn deck_width() -> u32 { DECK_W.to_u32() }
+
+@export("pool_deck_cells")
+pub fn deck_cells() -> u32 { DECK.to_u32() }
+
+priv fn deck_height(x: f32, z: f32) -> f32 {
+    if x.abs() < 4.0 && z.abs() < 2.5 { return 0.0 }
+    if x.abs() < 4.375 && z.abs() < 2.875 { 0.212 } else { 0.147 }
+}
+
+priv fn deck_cell(i: u64, j: u64) -> f32 {
+    let x = (i.to_f32() + 0.5) * DECK_DX - 25.0
+    let z = (j.to_f32() + 0.5) * DECK_DX - 20.0
+    deck_height(x, z)
+}
+
+priv fn wet(mut deck: [f32], x: f32, z: f32, volume: f32) {
+    let cx = (x + 25.0) / DECK_DX - 0.5
+    let cz = (z + 20.0) / DECK_DX - 0.5
+    let x0 = (cx - 1.8).to_u64()
+    let x1 = std.num.min(DECK_W, (cx + 2.8).to_u64())
+    let z0 = (cz - 1.8).to_u64()
+    let z1 = std.num.min(DECK_H, (cz + 2.8).to_u64())
+    let sum: f32 = 0.0
+    for j in z0..z1 {
+        for i in x0..x1 {
+            if deck_cell(i, j) == 0.0 { continue }
+            let dx = i.to_f32() - cx
+            let dz = j.to_f32() - cz
+            let weight = (3.24 - dx * dx - dz * dz).max(0.0)
+            sum += weight * weight
+        }
+    }
+    if sum == 0.0 { return }
+    let scale = volume / (sum * DECK_DX * DECK_DX)
+    for j in z0..z1 {
+        for i in x0..x1 {
+            if deck_cell(i, j) == 0.0 { continue }
+            let dx = i.to_f32() - cx
+            let dz = j.to_f32() - cz
+            let weight = (3.24 - dx * dx - dz * dz).max(0.0)
+            deck[j * DECK_W + i] += weight * weight * scale
+        }
+    }
+}
+
+// Limit the outward flux through each face to a quarter of the cell's
+// water. The raised coping can shed water onto the boards, not vice versa.
+priv fn runoff(mut deck: [f32], k: u64, level: f32, x: u64, z: u64, rate: f32) {
+    let floor = deck_cell(x, z)
+    if floor == 0.0 { return }
+    let neighbour = z * DECK_W + x
+    let head = level - (floor + deck[neighbour])
+    if head > 0.0 {
+        let amount = (rate * head).min(deck[k] * 0.249)
+        deck[DECK + k] -= amount
+        deck[DECK + neighbour] += amount
+    }
+}
+
+// Run at 30 Hz of simulation time. The boards drain slowly through the
+// joints. Tiny residual films disappear instead of spreading indefinitely.
+@export("pool_runoff")
+pub fn spread(mut deck: [f32]) -> f32 {
+    if deck.len() < 2 * DECK { return 0.0 }
+    for k in 0..DECK {
+        if deck[k] < 0.00001 { continue }
+        let x = k % DECK_W
+        let z = k / DECK_W
+        let level = deck[k] + deck_cell(x, z)
+        if x > 0 { runoff(mut deck, k, level, x - 1, z, 0.215) }
+        if x + 1 < DECK_W { runoff(mut deck, k, level, x + 1, z, 0.215) }
+        if z > 0 { runoff(mut deck, k, level, x, z - 1, 0.126) }
+        if z + 1 < DECK_H { runoff(mut deck, k, level, x, z + 1, 0.126) }
+    }
+    let remaining: f32 = 0.0
+    for k in 0..DECK {
+        let film = deck[k] + deck[DECK + k]
+        deck[k] = (film * 0.9976 - 0.000001).max(0.0)
+        deck[DECK + k] = 0.0
+        remaining += deck[k]
+    }
+    remaining * DECK_DX * DECK_DX
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "firn"
+    version: "1.0.0"
+    caps: []
+    ffi: Ffi { symbols: ["firn_*"] }
+}

@@ -1,0 +1,41 @@
+namespace firn
+
+// Keep calls within Blood separate from the C ABI entry points.
+@export("firn_length")
+pub fn api_length(course: u32) -> f64 { length(course) }
+
+@export("firn_gates")
+pub fn api_gates(course: u32) -> u32 { gates(course) }
+
+@export("firn_center")
+pub fn api_center(course: u32, s: f64) -> f64 { center(course, s) }
+
+@export("firn_width")
+pub fn api_width(course: u32, s: f64) -> f64 { width(course, s) }
+
+@export("firn_gate_s")
+pub fn api_gate_s(course: u32, index: u32) -> f64 { gate_s(course, index) }
+
+@export("firn_gate_x")
+pub fn api_gate_x(course: u32, index: u32) -> f64 { gate_x(course, index) }
+
+@export("firn_gate_radius")
+pub fn api_gate_radius(course: u32) -> f64 { gate_radius(course) }
+
+@export("firn_kickers")
+pub fn api_kickers(course: u32) -> u32 { kickers(course) }
+
+@export("firn_kicker_s")
+pub fn api_kicker_s(course: u32, index: u32) -> f64 { kicker_s(course, index) }
+
+@export("firn_base")
+pub fn api_base(course: u32, s: f64) -> f64 { base(course, s) }
+
+@export("firn_height")
+pub fn api_height(course: u32, x: f64, s: f64) -> f64 { height(course, x, s) }
+
+@export("firn_hazard_s")
+pub fn api_hazard_s(course: u32, index: u32) -> f64 { hazard_s(course, index) }
+
+@export("firn_hazard_x")
+pub fn api_hazard_x(course: u32, index: u32) -> f64 { hazard_x(course, index) }
