@@ -1,0 +1,4 @@
+.blood/
+/playground
+*.o
+/blood-*.tar.gz
