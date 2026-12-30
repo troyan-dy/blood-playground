@@ -1,0 +1,237 @@
+namespace pool
+
+// Airborne liquid, in SI units. A parcel's volume is carried all the way to
+// its final receiver, including after a ricochet or breakup. The first three
+// vec4s are also the instance buffer read by WebGL (no JS particle solver).
+@repr(C)
+@derive(Copy)
+pub struct Parcel {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub old_x: f32 = 0.0
+    pub old_y: f32 = 0.0
+    pub old_z: f32 = 0.0
+    pub kind: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub vz: f32 = 0.0
+    pub volume: f32 = 0.0
+    pub age: f32 = 0.0
+    pub neighbours: f32 = 0.0
+    pub near: f32 = 0.0
+    pub density: f32 = 0.0
+}
+
+priv const PRIMARY: f32 = 0.0
+priv const DEFLECTED: f32 = 1.0
+priv const SPRAY: f32 = 2.0
+priv const LIFTED: f32 = 3.0
+priv const SHEET: f32 = 4.0
+priv const RAIN: f32 = 5.0
+priv const RISING: f32 = 6.0
+priv const MIST: f32 = 7.0
+priv const CAPACITY: u64 = 40960
+// Keep space for a full column even if a series of impacts fills the spray
+// budget. If no spray slot is available its mass stays in the receiving layer.
+priv const SPRAY_LIMIT: u64 = 25500
+priv const HASH: u64 = 32768
+priv const PAIRS: u64 = HASH + CAPACITY
+priv const SCRATCH: u64 = PAIRS + CAPACITY * 16
+// A support length of 1.8 particle spacings (volume^(1/3)). Half of
+// 1.8 * (4π/3)^(1/3) multiplies the sum of the two equivalent radii.
+priv const KERNEL: f32 = 1.451
+
+// Detached fine mist and rain have very little interaction in flight.
+// The injected core, the impact sheet and the crown are dense liquid.
+priv fn coherent(kind: f32) -> bool {
+    kind == PRIMARY || kind == LIFTED || kind == SHEET
+}
+
+priv fn from_pool(kind: f32) -> bool {
+    kind == LIFTED || kind == MIST
+}
+
+// A separated ligament no longer represents one spherical drop. Resolve
+// it into smaller ballistic drops once its capillary time has elapsed.
+// The subgrid split preserves volume and all three momentum components.
+// The water's origin follows its children, so lifted pool water is never
+// metered again. A full buffer simply keeps the original liquid parcel.
+priv fn fragment(mut jet: Jet, mut p: [Parcel], first: u64, d: Parcel) -> u64 {
+    if !coherent(d.kind) || d.neighbours > 0.055 || d.volume < 0.00000036 { return first }
+    let time2 = 1000.0 * d.radius * d.radius * d.radius / 0.072
+    if d.age * d.age < time2 { return first }
+    let speed2 = d.vx * d.vx + d.vy * d.vy + d.vz * d.vz
+    if d.kind == PRIMARY {
+        let weber = 2.0 * d.radius * 1.2 * speed2 / 0.072
+        if weber < 12.0 { return first }
+    }
+    let count = std.num.min(7, 2 + (d.volume * 2500000.0).to_u64())
+    let end = first + count
+    if end > SPRAY_LIMIT { return first }
+    let kind = if from_pool(d.kind) { MIST } else { SPRAY }
+    let remaining = d.volume
+    let scale = (0.072 / (1000.0 * d.radius)).sqrt() * 1.6
+    let mx: f32 = 0.0
+    let my: f32 = 0.0
+    let mz: f32 = 0.0
+    for i in first..end {
+        let amount = if i + 1 == end { remaining } else {
+            remaining * (0.16 + 1.68 * uniform(mut jet)) / (end - i).to_f32()
+        }
+        remaining -= amount
+        let x = scale * (2.0 * uniform(mut jet) - 1.0)
+        let y = scale * (2.0 * uniform(mut jet) - 1.0)
+        let z = scale * (2.0 * uniform(mut jet) - 1.0)
+        mx += x * amount
+        my += y * amount
+        mz += z * amount
+        p[i] = Parcel {
+            x: d.x, y: d.y, z: d.z, radius: drop_radius(amount)
+            old_x: d.old_x, old_y: d.old_y, old_z: d.old_z, kind: kind
+            vx: x, vy: y, vz: z, volume: amount, age: d.age
+        }
+    }
+    for i in first..end {
+        p[i].vx += d.vx - mx / d.volume
+        p[i].vy += d.vy - my / d.volume
+        p[i].vz += d.vz - mz / d.volume
+    }
+    end
+}
+
+@export("pool_parcel_size")
+pub fn parcel_size() -> u32 { std.mem.size_of<Parcel>().to_u32() }
+
+@export("pool_capacity")
+pub fn capacity() -> u32 { CAPACITY.to_u32() }
+
+@export("pool_scratch")
+pub fn scratch_size() -> u32 { SCRATCH.to_u32() }
+
+// A compact cell list for a moving jet. Only a small fraction of a 50 m
+// terrace is occupied. Bucket collisions cost distance tests, never force
+// contributions. A pair is visited exactly once, on insertion of the latter.
+priv fn neighbourhood(mut p: [Parcel], count: u64, mut table: [u32]) -> u64 {
+    for h in 0..HASH { table[h] = 0 }
+    let max_radius: f32 = 0.0
+    for i in 0..count {
+        if coherent(p[i].kind) { max_radius = max_radius.max(p[i].radius) }
+    }
+    let cell_size = 2.0 * KERNEL * max_radius
+    let end = PAIRS
+    for i in 0..count {
+        if !coherent(p[i].kind) { continue }
+        let x = p[i].x
+        let y = p[i].y
+        let z = p[i].z
+        let ix = ((x + 64.0) / cell_size).to_u64()
+        let iy = ((y + 64.0) / cell_size).to_u64()
+        let iz = ((z + 64.0) / cell_size).to_u64()
+        let key = ix + iy * 73 + iz * 3001 + (if p[i].kind == PRIMARY { 0 } else { HASH / 2 })
+        let rho: f32 = 0.0
+        let near: f32 = 0.0
+        let links: u64 = 0
+        for dz in 0..3 {
+            let row = key + 3 * HASH - 3075 + dz * 3001
+            for dy in 0..3 {
+                let col = row + dy * 73
+                for cell in col..col + 3 {
+                    let head = table[cell % HASH]
+                    while head > 0 && links < 48 && end < SCRATCH {
+                        let j = head.to_u64() - 1
+                        head = table[HASH + j]
+                        let dx = x - p[j].x
+                        let dyj = y - p[j].y
+                        let dzj = z - p[j].z
+                        let rr = dx * dx + dyj * dyj + dzj * dzj
+                        let h = KERNEL * (p[i].radius + p[j].radius)
+                        if rr >= h * h || rr <= 0.0000000001 { continue }
+                        let w = 1.0 - rr.sqrt() / h
+                        let w2 = w * w
+                        rho += w2
+                        near += w * w2
+                        p[j].density += w2
+                        p[j].near += w * w2
+                        table[end] = (i * 65536 + j).to_u32()
+                        end += 1
+                        links += 1
+                    }
+                }
+            }
+        }
+        p[i].density = rho
+        p[i].near = near
+        table[HASH + i] = table[key % HASH]
+        table[key % HASH] = (i + 1).to_u32()
+    }
+    end
+}
+
+// One symmetric double-density relaxation pass (Clavet et al., 2005,
+// without elastic springs). The near pressure prevents clumping. A small
+// tensile branch allows a free rim to hold together and tear into ligaments.
+// Units below are velocity increments: the displacement is dt * delta-v.
+priv fn relax(mut p: [Parcel], count: u64, mut table: [u32]) {
+    let end = neighbourhood(mut p, count, mut table)
+    for i in 0..count {
+        if !coherent(p[i].kind) { continue }
+        let rho = p[i].density
+        p[i].neighbours = rho
+        p[i].density = (0.13 * (rho - 1.93)).clamp(-0.035, 0.17)
+        p[i].near = (0.124 * p[i].near).min(0.32)
+    }
+    for k in PAIRS..end {
+        let pair = table[k].to_u64()
+        let i = pair / 65536
+        let j = pair % 65536
+        let dx = p[i].x - p[j].x
+        let dy = p[i].y - p[j].y
+        let dz = p[i].z - p[j].z
+        let r = (dx * dx + dy * dy + dz * dz).sqrt()
+        let w = 1.0 - r / (KERNEL * (p[i].radius + p[j].radius))
+        let stress = p[i].density + p[j].density + w * (p[i].near + p[j].near)
+        let viscosity = 0.084 * w * w
+        let push = w * stress / r
+        let ux = dx * push + viscosity * (p[j].vx - p[i].vx)
+        let uy = dy * push + viscosity * (p[j].vy - p[i].vy)
+        let uz = dz * push + viscosity * (p[j].vz - p[i].vz)
+        let a = p[j].volume / (p[i].volume + p[j].volume)
+        let b = 1.0 - a
+        p[i].vx += a * ux
+        p[i].vy += a * uy
+        p[i].vz += a * uz
+        p[j].vx -= b * ux
+        p[j].vy -= b * uy
+        p[j].vz -= b * uz
+    }
+    for i in 0..count {
+        if !coherent(p[i].kind) { continue }
+        p[i].x = p[i].old_x + DT * p[i].vx
+        p[i].y = p[i].old_y + DT * (p[i].vy + 0.5 * GRAVITY * DT)
+        p[i].z = p[i].old_z + DT * p[i].vz
+    }
+}
+
+// Predict a ballistic step. Exposed drops see quadratic air resistance,
+// a dense column shields its interior from most of the entrained air.
+priv fn predict(mut p: [Parcel], count: u64) {
+    for i in 0..count {
+        let parcel = p[i]
+        let speed = (parcel.vx * parcel.vx + parcel.vy * parcel.vy + parcel.vz * parcel.vz).sqrt()
+        let shelter = if coherent(parcel.kind) { 0.15 / (1.0 + parcel.neighbours * 8.0) } else { 1.0 }
+        // 3 Cd rho_air / (8 rho_water * r), Cd ~ 0.47.
+        let drag = 1.0 / (1.0 + 0.000212 * shelter * speed * DT / parcel.radius)
+        p[i].vx = parcel.vx * drag
+        p[i].vy = parcel.vy * drag - GRAVITY * DT
+        p[i].vz = parcel.vz * drag
+        p[i].old_x = parcel.x
+        p[i].old_y = parcel.y
+        p[i].old_z = parcel.z
+        p[i].x = parcel.x + p[i].vx * DT
+        p[i].y = parcel.y + (p[i].vy + 0.5 * GRAVITY * DT) * DT
+        p[i].z = parcel.z + p[i].vz * DT
+        p[i].age += DT
+    }
+}

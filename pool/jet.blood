@@ -1,124 +1,242 @@
 namespace pool
 
-// Each tick emits a parcel at a fixed height. Once it leaves the nozzle it
-// cannot be steered. The trail is ordered from the newest to the oldest.
-// A parcel contains x, y, z, litres/second and the elevation at its target.
-priv const FLIGHT: u64 = 54
-priv const STRIDE: u64 = 5
-priv const TRAIL: u64 = STRIDE * FLIGHT
-
+// All control state lives in Wasm memory, alongside the pool and terrace.
+// Volumes are in m³ internally. Only counters and the tap rate use litres.
 @repr(C)
-@derive(Copy)
 pub struct Jet {
     pub aim_x: f32 = 0.0
     pub aim_z: f32 = 0.0
+    pub outlet_x: f32 = 0.0
+    pub outlet_y: f32 = 0.0
+    pub outlet_z: f32 = 0.0
+    pub move_x: f32 = 0.0
+    pub move_z: f32 = 0.0
+    pub axis_x: f32 = 0.0
+    pub axis_y: f32 = 0.0
+    pub axis_z: f32 = 0.0
+    pub aperture: f32 = 0.0
     pub hit_x: f32 = 0.0
     pub hit_y: f32 = 0.0
     pub hit_z: f32 = 0.0
     pub impact: f32 = 0.0
     pub basin_l: f32 = 0.0
     pub deck_l: f32 = 0.0
-    pub phase: f32 = 0.0
+    pub runoff_l: f32 = 0.0
+    pub overflow_l: f32 = 0.0
+    pub flight_l: f32 = 0.0
+    pub loft_l: f32 = 0.0
+    pub spill_l: f32 = 0.0
     pub active: f32 = 0.0
+    pub primary: f32 = 0.0
+    pub liquid: f32 = 0.0
+    pub rising: f32 = 0.0
+    pub rain_pool_l: f32 = 0.0
+    pub rain_deck_l: f32 = 0.0
+    pub landed_on_deck: f32 = 0.0
+    pub clock: f32 = 0.0
+    pub seed: f32 = 0.0
+    pub eddy_x: f32 = 0.0
+    pub eddy_z: f32 = 0.0
+    pub eddy_y: f32 = 0.0
+    pub spin: f32 = 0.0
+    pub basin_error: f32 = 0.0
+    pub deck_error: f32 = 0.0
+    pub overflow_error: f32 = 0.0
+    pub last_ball_y: f32 = 0.0
 }
 
 @export("pool_jet_size")
 pub fn jet_size() -> u32 { std.mem.size_of<Jet>().to_u32() }
 
-@export("pool_trail_size")
-pub fn trail_size() -> u32 { TRAIL.to_u32() }
-
-priv fn strike(mut f: [f32], mut b: Ball, mut deck: [f32], mut jet: Jet,
-    x: f32, z: f32, y: f32, rate: f32, contact: bool) {
-    let litres = rate * DT
-    let volume = litres * 0.001
-    jet.hit_x = x
-    jet.hit_y = y
-    jet.hit_z = z
-    jet.impact += rate
-    if deck_height(x, z) > 0.0 {
-        wet(mut deck, x, z, volume)
-        jet.deck_l += litres
-        return
-    }
-    if contact {
-        // The intercepted mass transfers downward momentum and pushes an
-        // off-centre ball sideways. Limit speed when the sphere is light.
-        let mass = b.density * 1000.0 * submerged(b.radius, 2.0 * b.radius)
-        let impulse = litres * 8.6 / mass
-        b.vy = (b.vy - impulse).max(-6.0)
-        b.vx = (b.vx + (b.x - x) / b.radius * impulse).clamp(-6.0, 6.0)
-        b.vz = (b.vz + (b.z - z) / b.radius * impulse).clamp(-6.0, 6.0)
-    }
-    // A skimmer drains excess inflow above 11 cm of added mean depth.
-    // The local depression and the surrounding ridge are volume-neutral.
-    let net = litres.min((4400.0 - jet.basin_l).max(0.0)) * 0.001
-    jet.basin_l += litres
-    // A turbulent jet varies in pressure, never in the metered volume.
-    let pulse = 3.2 + 2.4 * jet.phase.sin() + 0.58 * (jet.phase * 2.0).sin()
-    let impulse = volume * (if contact { 0.36 } else { pulse })
-    displace(mut f, x, z, 0.224, -impulse)
-    displace(mut f, x, z, 0.46, impulse + net)
+// Compensated accumulation keeps millilitre impacts visible even after
+// several minutes of flow. The skimmer limits the mean rise to 11 cm.
+priv fn meter(mut counter: f32, mut error: f32, litres: f32) {
+    let corrected = litres - error
+    let sum = counter + corrected
+    error = (sum - counter) - corrected
+    counter = sum
 }
 
+priv fn receive(mut f: [f32], mut jet: Jet, x: f32, z: f32, volume: f32) {
+    let litres = volume * 1000.0
+    let kept = litres.min((4400.0 - jet.basin_l + jet.overflow_l + jet.spill_l).max(0.0))
+    meter(mut jet.basin_l, mut jet.basin_error, litres)
+    if kept < litres { meter(mut jet.overflow_l, mut jet.overflow_error, litres - kept) }
+    displace(mut f, x, z, 0.123, kept * 0.001)
+}
+
+// 24-bit deterministic seed, exactly representable in the flat f32 ABI.
+priv fn uniform(mut jet: Jet) -> f32 {
+    let state = (jet.seed.to_u64() * 1664525 + 1013904223) % 16777216
+    jet.seed = state.to_f32()
+    jet.seed * (1.0 / 16777216.0)
+}
+
+priv fn drop_radius(volume: f32) -> f32 {
+    // Solve 4πr³/3 = V in millimetres. All sources use microlitres to ml.
+    let cube = volume * 238732414.6
+    let r: f32 = if cube > 65.0 { 8.0 } else { 2.8 }
+    for _ in 0..4 { r = (2.0 * r + cube / (r * r)) / 3.0 }
+    r * 0.001
+}
+
+priv const OUTLET_Y: f32 = 2.45
+priv const DOWN: f32 = 4.82
+priv const JET_X: f32 = 2.75
+priv const JET_Z: f32 = 1.35
+
+// A damped mount follows the target. Water leaves with the *sum* of the
+// outlet velocity and its velocity relative to the moving aperture. Limited
+// steering partly compensates the translation, like aiming a moving tap.
+priv fn aim(mut jet: Jet, x: f32, z: f32) {
+    let target_x = x.clamp(-24.7, 24.7)
+    let target_z = z.clamp(-19.7, 19.7)
+    let drop = OUTLET_Y - deck_height(target_x, target_z)
+    let flight = ((DOWN * DOWN + 2.0 * GRAVITY * drop).sqrt() - DOWN) / GRAVITY
+    let gx = target_x - JET_X * flight
+    let gz = target_z - JET_Z * flight
+    if jet.aperture == 0.0 {
+        jet.outlet_x = gx
+        jet.outlet_y = OUTLET_Y
+        jet.outlet_z = gz
+        jet.move_x = 0.0
+        jet.move_z = 0.0
+        jet.axis_x = JET_X
+        jet.axis_y = -DOWN
+        jet.axis_z = JET_Z
+    }
+    let dx = gx - jet.outlet_x
+    let dz = gz - jet.outlet_z
+    let gain = 17.0 / (1.0 + 3.4 * (dx * dx + dz * dz)).sqrt()
+    jet.move_x += (dx * gain - jet.move_x) * DT * 31.0
+    jet.move_z += (dz * gain - jet.move_z) * DT * 31.0
+    jet.outlet_x += jet.move_x * DT
+    jet.outlet_z += jet.move_z * DT
+    let rx = dx / flight - jet.move_x
+    let rz = dz / flight - jet.move_z
+    let steer = 0.8 / (1.0 + 0.15 * (rx * rx + rz * rz)).sqrt()
+    jet.axis_x += (JET_X + steer * rx - jet.axis_x) * DT * 26.0
+    jet.axis_z += (JET_Z + steer * rz - jet.axis_z) * DT * 26.0
+    jet.aim_x = jet.outlet_x + (jet.axis_x + jet.move_x) * flight
+    jet.aim_z = jet.outlet_z + (jet.axis_z + jet.move_z) * flight
+}
+
+// Stratified samples of the *volume* passing a circular orifice in dt.
+// Tangential fluctuations and changing axial speed are injected at the
+// nozzle only. Nothing here prescribes a trajectory or the position of a hit.
+priv fn emit(mut jet: Jet, mut p: [Parcel], first: u64, x: f32, z: f32, rate: f32) -> u64 {
+    let open = jet.aperture > 0.0
+    let from_x = jet.outlet_x
+    let from_z = jet.outlet_z
+    let old_vx = jet.move_x + jet.axis_x
+    let old_vz = jet.move_z + jet.axis_z
+    aim(mut jet, x, z)
+    let lateral = (jet.axis_x * jet.axis_x + jet.axis_z * jet.axis_z).sqrt()
+    let ax = jet.axis_x / lateral
+    let az = jet.axis_z / lateral
+    let speed = (DOWN * DOWN + lateral * lateral).sqrt()
+    jet.aperture = (rate * 0.001 / (std.f32.PI * speed)).sqrt()
+    let litres = rate * DT
+    // At low flow the orifice narrows faster than the falling water slows.
+    // Increase its sampling density so even the thinnest stream has several
+    // layers across its diameter. Parcel size follows flow, never frame rate.
+    let ml = 0.50 + rate / 15.0
+    let count = std.num.min(CAPACITY - first, std.num.max(1, (litres * 1000.0 / ml + 0.5).to_u64()))
+    if count == 0 { return first }
+    let volume = litres * 0.001 / count.to_f32()
+    let r = drop_radius(volume)
+    let eddy_x = uniform(mut jet) - 0.5
+    let eddy_z = uniform(mut jet) - 0.5
+    let eddy_y = uniform(mut jet) - 0.5
+    jet.eddy_x = 0.86 * jet.eddy_x + 0.068 * eddy_x
+    jet.eddy_z = 0.86 * jet.eddy_z + 0.068 * eddy_z
+    jet.eddy_y = 0.88 * jet.eddy_y + 0.112 * eddy_y
+    jet.spin = 0.9 * jet.spin + 0.073 * (uniform(mut jet) - 0.5)
+    let phase = std.f32.TAU * uniform(mut jet)
+    for i in 0..count {
+        let a = phase + 2.39996323 * i.to_f32()
+        let radial = ((i.to_f32() + 0.5) / count.to_f32()).sqrt()
+        let u = a.cos() * radial
+        let v = a.sin() * radial
+        // Orthonormal frame of the tilted outlet.
+        let rx = az * u + ax * DOWN / speed * v
+        let ry = lateral / speed * v
+        let rz = -ax * u + az * DOWN / speed * v
+        // The outlet sweeps a segment during a tick. Give each parcel its
+        // own birth time along it, so a fast flick never prints a row of
+        // identical disks spaced by the 180 Hz numerical step.
+        let age = 0.75487767 * i.to_f32() + 0.22 * uniform(mut jet)
+        let phase_in_tick = age - age.to_u64().to_f32()
+        let t = phase_in_tick * DT
+        let shear = radial * radial * radial * radial
+        let speed_noise = jet.eddy_y - 0.118 * shear + 0.048 * (uniform(mut jet) - 0.5)
+        let spread = 0.036 + 0.213 * shear
+        let trace: f32 = if open { phase_in_tick } else { 0.0 }
+        let flow_x = jet.axis_x + jet.move_x
+        let flow_z = jet.axis_z + jet.move_z
+        let vx = flow_x + trace * (old_vx - flow_x) + jet.eddy_x + spread * (uniform(mut jet) - 0.5) - rz * jet.spin
+        let vy = -DOWN - speed_noise
+        let vz = flow_z + trace * (old_vz - flow_z) + jet.eddy_z + spread * (uniform(mut jet) - 0.5) + rx * jet.spin
+        let ox = jet.outlet_x + jet.aperture * rx + (from_x - jet.outlet_x) * trace
+        let oy = jet.outlet_y + jet.aperture * ry
+        let oz = jet.outlet_z + jet.aperture * rz + (from_z - jet.outlet_z) * trace
+        p[first + i] = Parcel {
+            x: ox + vx * t, y: oy + vy * t - 0.5 * GRAVITY * t * t, z: oz + vz * t
+            old_x: ox, old_y: oy, old_z: oz
+            radius: r, volume: volume, vx: vx, vy: vy - GRAVITY * t, vz: vz, age: t
+        }
+    }
+    first + count
+}
+
+// Emit after integrating the previous batch. Inputs only affect new water.
+// Compaction moves both positions of a parcel, so interpolation never joins
+// unrelated drops even when the nozzle teleports or closes between ticks.
 @export("pool_pour")
-pub fn pour(mut f: [f32], mut b: Ball, mut jet: Jet, mut trail: [f32], mut deck: [f32],
-    target_x: f32, target_z: f32, litres_per_second: f32) {
-    if f.len() < SIZE || trail.len() < TRAIL || deck.len() < DECK * 2 { return }
+pub fn pour(mut f: [f32], mut b: Ball, mut jet: Jet, mut p: [Parcel], mut scratch: [u32],
+    mut deck: [f32], x: f32, z: f32, litres_per_second: f32) {
+    if f.len() < SIZE || p.len() < CAPACITY || scratch.len() < SCRATCH || deck.len() < DECK_SIZE { return }
     let rate = litres_per_second.clamp(0.0, 40.0)
     jet.impact = 0.0
-    if rate == 0.0 && jet.active == 0.0 { return }
-    jet.phase += std.f32.TAU * 3.7 * DT
-    if jet.phase >= std.f32.TAU { jet.phase -= std.f32.TAU }
-    let duration = FLIGHT.to_f32() * DT
-    let remaining: u64 = 0
-    let slot = FLIGHT
-    while slot > 0 {
-        let k = slot * STRIDE
-        let previous = k - STRIDE
-        let q = trail[previous + 3]
-        if k < TRAIL { trail[k + 3] = 0.0 }
-        if q > 0.0 {
-            let t = slot.to_f32() * DT
-            let alpha = slot.to_f32() / FLIGHT.to_f32()
-            let x = trail[previous] + 0.009
-            let z = trail[previous + 2] + 0.016
-            let elevation = trail[previous + 4]
-            let y = 2.45 * (1.0 - alpha) + elevation * alpha + 0.5 * GRAVITY * t * (duration - t)
-            let floor = deck_height(x, z)
-            let surface = if floor > 0.0 { floor } else {
-                let i = ((x + 4.0) / DX).to_u64()
-                let j = ((z + 2.5) / DX).to_u64()
-                f[std.num.min(j, HEIGHT - 1) * WIDTH + std.num.min(i, WIDTH - 1)]
-            }
-            let dx = x - b.x
-            let dy = y - b.y
-            let dz = z - b.z
-            let contact = b.radius > 0.0 && y > surface && dx * dx + dy * dy + dz * dz < b.radius * b.radius
-            if contact || y <= surface || slot == FLIGHT {
-                let hit = if contact { y } else { surface }
-                strike(mut f, mut b, mut deck, mut jet, x, z, hit, q, contact)
-            } else {
-                trail[k] = x
-                trail[k + 1] = y
-                trail[k + 2] = z
-                trail[k + 3] = q
-                trail[k + 4] = elevation
-                remaining += 1
-            }
+    jet.landed_on_deck = 0.0
+    jet.clock += DT
+    if jet.clock >= std.f32.TAU { jet.clock -= std.f32.TAU }
+    let count = std.num.min(CAPACITY, jet.active.to_u64())
+    if count > 0 {
+        predict(mut p, count)
+        if jet.liquid > 1.0 { relax(mut p, count, mut scratch) }
+        count = collide(mut f, mut b, mut deck, mut jet, mut p, count)
+    }
+    if b.radius > 0.0 && b.vy < -0.9 {
+        let level = pool_surface(f, b.x, b.z)
+        if jet.last_ball_y > level && b.y - b.radius <= level {
+            count = crown(mut f, mut jet, mut p, count, b.x, b.z, b.radius, -b.vy)
         }
-        slot -= 1
     }
+    jet.last_ball_y = b.y - b.radius
     if rate > 0.0 {
-        let blend: f32 = if trail[3] > 0.0 { 0.17 } else { 1.0 }
-        jet.aim_x += (target_x.clamp(-24.9, 24.9) - jet.aim_x) * blend
-        jet.aim_z += (target_z.clamp(-19.9, 19.9) - jet.aim_z) * blend
-        trail[0] = jet.aim_x - 0.009 * FLIGHT.to_f32()
-        trail[1] = 2.45
-        trail[2] = jet.aim_z - 0.016 * FLIGHT.to_f32()
-        trail[4] = deck_height(jet.aim_x, jet.aim_z)
-        remaining += 1
+        count = emit(mut jet, mut p, count, x, z, rate)
+    } else {
+        jet.aperture = 0.0
     }
-    trail[3] = rate
-    jet.active = remaining.to_f32()
+    let primary: u64 = 0
+    let liquid: u64 = 0
+    let rising: u64 = 0
+    let flight: f64 = 0.0
+    let loft: f64 = 0.0
+    for i in 0..count {
+        if p[i].kind == RISING {
+            rising += 1
+            continue
+        }
+        if p[i].kind == PRIMARY { primary += 1 }
+        if coherent(p[i].kind) { liquid += 1 }
+        if from_pool(p[i].kind) { loft += p[i].volume.to_f64() } else { flight += p[i].volume.to_f64() }
+    }
+    jet.primary = primary.to_f32()
+    jet.liquid = liquid.to_f32()
+    jet.rising = rising.to_f32()
+    jet.active = count.to_f32()
+    jet.flight_l = (flight * 1000.0).to_f32()
+    jet.loft_l = (loft * 1000.0).to_f32()
 }

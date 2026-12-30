@@ -17,7 +17,7 @@ if not exist "node_modules\esbuild\package.json" (
 )
 call blood.cmd pkg fetch || exit /b 1
 call blood.cmd --frozen build firn --target wasm32 --emit cdylib --release -o web/ride.wasm || exit /b 1
-call blood.cmd --frozen build pool --target wasm32 --emit cdylib --release -o web/pool.wasm || exit /b 1
+call blood.cmd --frozen build pool --target wasm32 --emit cdylib --release --opt 3 -o web/pool.wasm || exit /b 1
 call blood.cmd --frozen build playground --target wasm32 --emit cdylib --release --opt s -o .local/pulse.wasm || exit /b 1
 call blood.cmd --frozen build playground.main --release --opt 3 -o .local/site || exit /b 1
 call npm run build || exit /b 1

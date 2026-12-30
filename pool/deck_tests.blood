@@ -1,0 +1,104 @@
+namespace pool
+
+priv fn sheet_volume(deck: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..DECK {
+        assert deck[k] >= 0.0
+        sum += deck[k].to_f64()
+    }
+    sum * AREA.to_f64()
+}
+
+test "a dry tile accepts a clipped deposit without losing volume" {
+    let deck = Vec.filled<f32>(DECK_SIZE, 0.0)
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let jet = Jet {}
+    wet(mut deck.items.slice_mut(0, DECK_SIZE), -25.0, -20.0, 0.00002)
+    wet(mut deck.items.slice_mut(0, DECK_SIZE), 25.0, 20.0, 0.00002)
+    assert film_at(deck, -25.0, -20.0) > 0.0
+    assert film_at(deck, 25.0, 20.0) > 0.0
+    assert drain(mut deck.items.slice_mut(0, DECK_SIZE - 1), mut f.items.slice_mut(0, SIZE), mut jet) == 0.0
+    assert drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE - 1), mut jet) == 0.0
+    assert (sheet_volume(deck) - 0.00004).abs() < 0.00000001
+    let remaining = drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet)
+    assert remaining > 0.0
+    assert (remaining + seepage(deck) - 0.00004).abs() < 0.00000001
+}
+
+test "a sheet keeps its momentum after shutoff and leaves a damp footprint" {
+    let deck = Vec.filled<f32>(DECK_SIZE, 0.0)
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let jet = Jet {}
+    let start = 480 * DECK_W + 750
+    deposit(mut deck.items.slice_mut(0, DECK_SIZE), 6.25, 0.0, 0.0004, 3.0, 0.0, 3.0)
+    assert deck[start + 5] == 0.0
+    assert deck[tile_of(start + 5)] == 0.0
+    for _ in 0..24 {
+        assert drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet) > 0.0
+    }
+    assert deck[start + 5] > 0.0001
+    assert deck[tile_of(start + 5)] == 2.0
+    assert deck[start + 5] > deck[start - 5]
+    assert deck[STAIN + start] > 0.95
+    assert jet.runoff_l == 0.0
+    assert seepage(deck) > 0.0
+    assert (sheet_volume(deck) + seepage(deck).to_f64() - 0.0004).abs() < 0.00000001
+}
+
+test "the coping drains into the pool but a shallow film on the boards cannot climb it" {
+    let deck = Vec.filled<f32>(DECK_SIZE, 0.0)
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let jet = Jet {}
+    deposit(mut deck.items.slice_mut(0, DECK_SIZE), 4.38, 0.0, 0.0001, -3.0, 0.0, 5.0)
+    assert film_at(deck, 4.376, 0.0) > 0.0
+    assert film_at(deck, 4.374, 0.0) == 0.0
+    for _ in 0..30 {
+        let _ = drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet)
+    }
+    assert film_at(deck, 4.34, 0.0) == 0.0
+    assert jet.runoff_l == 0.0
+    deposit(mut deck.items.slice_mut(0, DECK_SIZE), -4.04, 0.0, 0.0004, 3.0, 0.0, 4.0)
+    for _ in 0..24 {
+        let _ = drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet)
+    }
+    assert film_at(deck, -3.95, 0.0) == 0.0
+    assert jet.runoff_l > 0.04 && jet.runoff_l < 0.4
+    assert (jet.basin_l - jet.runoff_l).abs() < 0.00001
+    assert f[AIR + 60 * WIDTH] > 0.0
+    let total = sheet_volume(deck) + seepage(deck).to_f64() + jet.runoff_l.to_f64() * 0.001
+    assert (total - 0.0005).abs() < 0.00000001
+}
+
+test "a pinned drop dries into a temporary stain and then lets the tile sleep" {
+    let deck = Vec.filled<f32>(DECK_SIZE, 0.0)
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let jet = Jet {}
+    let k = 480 * DECK_W + 744
+    wet(mut deck.items.slice_mut(0, DECK_SIZE), 6.0 + DECK_DX * 0.5, DECK_DX * 0.5, 0.000000045)
+    for _ in 0..135 {
+        assert drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet) > 0.0
+    }
+    assert deck[k] == 0.0
+    assert deck[STAIN + k] > 0.2
+    assert deck[tile_of(k)] == 1.0
+    assert (seepage(deck) - 0.000000045).abs() < 0.0000000001
+    for _ in 0..540 {
+        let _ = drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet)
+    }
+    assert deck[tile_of(k)] == 0.0
+    assert deck[STAIN + k] == 0.0
+    assert drain(mut deck.items.slice_mut(0, DECK_SIZE), mut f.items.slice_mut(0, SIZE), mut jet) == 0.0
+}
+
+test "equal surface elevations across an uneven bed produce no current" {
+    let deck = Vec.filled<f32>(DECK_SIZE, 0.0)
+    let k: u64 = 123
+    deck[BED + k] = 0.146
+    deck[BED + k + 1] = 0.148
+    deck[k] = 0.006
+    deck[k + 1] = 0.004
+    transfer(mut deck.items.slice_mut(0, DECK_SIZE), k, k + 1, true)
+    assert deck[DH + k].abs() < 0.00000001
+    assert deck[DMX + k].abs() < 0.00000001
+    assert deck[DMX + k + 1].abs() < 0.00000001
+}

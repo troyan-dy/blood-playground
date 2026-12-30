@@ -1,12 +1,27 @@
 namespace pool
 
-// A thin layer on a 50 m x 40 m terrace with 12.5 cm cells. The first
-// plane is uploaded to WebGL as water depth in metres. The second plane
-// collects fluxes so that spreading is independent of traversal order.
-priv const DECK_W: u64 = 400
-priv const DECK_H: u64 = 320
+// 50 x 40 m terrace. The first two planes go straight to the GPU: bulk
+// water depth in metres and the slower drying stain left behind it. The
+// solver visits 16 x 16 tiles touched by water, including isolated drops.
+priv const DECK_W: u64 = 1200
+priv const DECK_H: u64 = 960
 priv const DECK: u64 = DECK_W * DECK_H
-priv const DECK_DX: f32 = 0.125
+priv const DECK_DX: f32 = 1.0 / 24.0
+priv const AREA: f32 = DECK_DX * DECK_DX
+priv const TILE: u64 = 16
+priv const TILES_X: u64 = DECK_W / TILE
+priv const TILES: u64 = TILES_X * (DECK_H / TILE)
+priv const STAIN: u64 = DECK
+priv const MX: u64 = 2 * DECK
+priv const MZ: u64 = 3 * DECK
+priv const BED: u64 = 4 * DECK
+priv const DH: u64 = 5 * DECK
+priv const DMX: u64 = 6 * DECK
+priv const DMZ: u64 = 7 * DECK
+priv const ACTIVE: u64 = 8 * DECK
+priv const LOST: u64 = ACTIVE + TILES
+priv const RUNOFF_ERROR: u64 = LOST + 2
+priv const DECK_SIZE: u64 = LOST + 3
 
 @export("pool_deck_width")
 pub fn deck_width() -> u32 { DECK_W.to_u32() }
@@ -14,82 +29,294 @@ pub fn deck_width() -> u32 { DECK_W.to_u32() }
 @export("pool_deck_cells")
 pub fn deck_cells() -> u32 { DECK.to_u32() }
 
+@export("pool_deck_size")
+pub fn deck_size() -> u32 { DECK_SIZE.to_u32() }
+
+@export("pool_deck_tile")
+pub fn tile_width() -> u32 { TILE.to_u32() }
+
+@export("pool_deck_active")
+pub fn active_tiles() -> u32 { ACTIVE.to_u32() }
+
+// Cumulative cubic metres lost to joints, absorption and evaporation.
+@export("pool_seepage")
+pub fn seepage(deck: [f32]) -> f32 {
+    if deck.len() < DECK_SIZE { return 0.0 }
+    deck[LOST]
+}
+
 priv fn deck_height(x: f32, z: f32) -> f32 {
     if x.abs() < 4.0 && z.abs() < 2.5 { return 0.0 }
     if x.abs() < 4.375 && z.abs() < 2.875 { 0.212 } else { 0.147 }
 }
 
-priv fn deck_cell(i: u64, j: u64) -> f32 {
-    let x = (i.to_f32() + 0.5) * DECK_DX - 25.0
-    let z = (j.to_f32() + 0.5) * DECK_DX - 20.0
-    deck_height(x, z)
+priv fn film_at(deck: [f32], x: f32, z: f32) -> f32 {
+    // At a step sample the closest cell centre on the struck surface.
+    // A millimetre from the edge, a wet board must not lift a dry coping.
+    let ax = x.abs()
+    let az = z.abs()
+    let half = DECK_DX * 0.5
+    if ax < 4.0 && az < 2.5 { return 0.0 }
+    if ax < 4.375 && az < 2.875 {
+        ax = ax.min(4.375 - half)
+        az = az.min(2.875 - half)
+        if ax >= 4.0 { ax = ax.max(4.0 + half) }
+        if az >= 2.5 { az = az.max(2.5 + half) }
+    } else {
+        if ax >= 4.375 { ax = ax.max(4.375 + half) }
+        if az >= 2.875 { az = az.max(2.875 + half) }
+    }
+    let cx = if x < 0.0 { 25.0 - ax } else { 25.0 + ax }
+    let cz = if z < 0.0 { 20.0 - az } else { 20.0 + az }
+    layer_height(deck, 0, DECK_W, DECK_H, cx / DECK_DX - 0.5, cz / DECK_DX - 0.5)
 }
 
-priv fn wet(mut deck: [f32], x: f32, z: f32, volume: f32) {
-    let cx = (x + 25.0) / DECK_DX - 0.5
-    let cz = (z + 20.0) / DECK_DX - 0.5
-    let x0 = (cx - 1.8).to_u64()
-    let x1 = std.num.min(DECK_W, (cx + 2.8).to_u64())
-    let z0 = (cz - 1.8).to_u64()
-    let z1 = std.num.min(DECK_H, (cz + 2.8).to_u64())
+priv fn tile_of(k: u64) -> u64 {
+    ACTIVE + (k / DECK_W / TILE) * TILES_X + (k % DECK_W) / TILE
+}
+
+priv fn tile_origin(tile: u64) -> u64 {
+    ((tile / TILES_X) * DECK_W + tile % TILES_X) * TILE
+}
+
+// Cache the local hydraulic elevation. The boards have transverse camber,
+// a gentle fall away from the pool and millimetre-scale unevenness.
+// A negative bed is an open edge draining into the basin.
+priv fn bed_at(mut deck: [f32], k: u64) -> f32 {
+    if deck[BED + k] != 0.0 { return deck[BED + k] }
+    let x = ((k % DECK_W).to_f32() + 0.5) * DECK_DX - 25.0
+    let z = ((k / DECK_W).to_f32() + 0.5) * DECK_DX - 20.0
+    let height = deck_height(x, z)
+    let bed = if height == 0.0 { -1.0 } else if height > 0.2 { height } else {
+        let fall = (x.abs() - 4.375).max(z.abs() - 2.875).min(5.0)
+        let warp = 0.0012 * (1.7 * x + 2.4 * z).sin() + 0.0007 * (3.4 * x - 5.3 * z).sin()
+        // Offset by exactly 200 boards to floor negative coordinates as well.
+        let board = ((z + 30.25) / 0.15125).to_u64().to_f32()
+        let tilt = 0.0016 * (board * 13.41 + 0.83 * x).sin() + 0.00048 * (7.5 * x + board * 6.1).sin()
+        let seam = (std.f32.TAU * z / 0.15125).cos()
+        height - 0.008 * fall + warp + tilt - 0.00135 * seam - 0.00078 * seam.max(0.0)
+    }
+    deck[BED + k] = bed
+    bed
+}
+
+// Deposit the incoming momentum and redirect part of the normal impulse
+// into the thin radial sheet. Normalise over just the struck material so
+// hitting the lip does not teleport water through the stone.
+priv fn deposit(mut deck: [f32], x: f32, z: f32, volume: f32, vx: f32, vz: f32, speed: f32) {
+    if volume <= 0.0 || deck.len() < DECK_SIZE { return }
+    let floor = deck_height(x, z)
+    if floor == 0.0 { return }
+    let cx = ((x + 25.0) / DECK_DX - 0.5).clamp(0.0, DECK_W.to_f32() - 1.0)
+    let cz = ((z + 20.0) / DECK_DX - 0.5).clamp(0.0, DECK_H.to_f32() - 1.0)
+    let radial = (speed.abs() * 0.39).min(3.2)
+    // Sub-millilitre droplets land on one or two cells. The fast core
+    // redistributes its momentum over a wider contact patch.
+    let mist = volume < 0.00000025 || (volume < 0.000001 && speed.abs() < 5.0)
+    let r = if mist { 0.84 + 0.08 * radial } else { 1.06 + 0.42 * radial }
+    let x0 = (cx - r).to_u64()
+    let x1 = std.num.min(DECK_W, (cx + r + 1.0).to_u64())
+    let z0 = (cz - r).to_u64()
+    let z1 = std.num.min(DECK_H, (cz + r + 1.0).to_u64())
     let sum: f32 = 0.0
     for j in z0..z1 {
         for i in x0..x1 {
-            if deck_cell(i, j) == 0.0 { continue }
             let dx = i.to_f32() - cx
             let dz = j.to_f32() - cz
-            let weight = (3.24 - dx * dx - dz * dz).max(0.0)
-            sum += weight * weight
+            let w = r * r - (dx * dx + dz * dz)
+            if w <= 0.0 { continue }
+            let bed = bed_at(mut deck, j * DECK_W + i)
+            if bed > 0.0 && (bed > 0.2) == (floor > 0.2) { sum += w * w }
         }
     }
     if sum == 0.0 { return }
-    let scale = volume / (sum * DECK_DX * DECK_DX)
+    let scale = volume / (sum * AREA)
     for j in z0..z1 {
         for i in x0..x1 {
-            if deck_cell(i, j) == 0.0 { continue }
             let dx = i.to_f32() - cx
             let dz = j.to_f32() - cz
-            let weight = (3.24 - dx * dx - dz * dz).max(0.0)
-            deck[j * DECK_W + i] += weight * weight * scale
+            let d2 = dx * dx + dz * dz
+            let w = r * r - d2
+            let k = j * DECK_W + i
+            let bed = deck[BED + k]
+            if w <= 0.0 || bed <= 0.0 || (bed > 0.2) != (floor > 0.2) { continue }
+            let h = w * w * scale
+            let kick = radial / (d2 + 0.16).sqrt()
+            deck[k] += h
+            deck[MX + k] += h * (0.74 * vx + kick * dx).clamp(-3.2, 3.2)
+            deck[MZ + k] += h * (0.74 * vz + kick * dz).clamp(-3.2, 3.2)
+            deck[tile_of(k)] = 2.0
         }
     }
 }
 
-// Limit the outward flux through each face to a quarter of the cell's
-// water. The raised coping can shed water onto the boards, not vice versa.
-priv fn runoff(mut deck: [f32], k: u64, level: f32, x: u64, z: u64, rate: f32) {
-    let floor = deck_cell(x, z)
-    if floor == 0.0 { return }
-    let neighbour = z * DECK_W + x
-    let head = level - (floor + deck[neighbour])
-    if head > 0.0 {
-        let amount = (rate * head).min(deck[k] * 0.249)
-        deck[DECK + k] -= amount
-        deck[DECK + neighbour] += amount
+priv fn wet(mut deck: [f32], x: f32, z: f32, volume: f32) {
+    deposit(mut deck, x, z, volume, 0.0, 0.0, 0.0)
+}
+
+// Local Lax-Friedrichs flux with hydrostatic reconstruction at a bed step.
+// h, hu and hv are cell averages. The paired pressure terms include the
+// bed reaction so a horizontal free surface can rest on uneven boards.
+// The maximum wave speed keeps 2 * dt/dx * s < 1 and outgoing depth
+// nonnegative even for an isolated cell next to a dry board.
+priv fn transfer(mut deck: [f32], a: u64, b: u64, along_x: bool) {
+    let ha = deck[a]
+    let hb = deck[b]
+    let za = bed_at(mut deck, a)
+    let zb = bed_at(mut deck, b)
+    let top = za.max(zb)
+    // A sub-millimetre contact head pins the front on a dry surface.
+    // Previously wetted boards offer less resistance to a new wave.
+    if hb == 0.0 && zb > 0.0 { top += 0.00062 * (1.0 - deck[STAIN + b]) }
+    if ha == 0.0 && za > 0.0 { top += 0.00062 * (1.0 - deck[STAIN + a]) }
+    let left = (ha - (top - za)).max(0.0)
+    let right = (hb - (top - zb)).max(0.0)
+    if left + right <= 0.0 { return }
+    let ia = 1.0 / ha.max(0.000001)
+    let ib = 1.0 / hb.max(0.000001)
+    let ax = deck[MX + a] * ia
+    let az = deck[MZ + a] * ia
+    let bx = deck[MX + b] * ib
+    let bz = deck[MZ + b] * ib
+    let ua = if along_x { ax } else { az }
+    let ub = if along_x { bx } else { bz }
+    let speed = (ua.abs() + (GRAVITY * left).sqrt()).max(ub.abs() + (GRAVITY * right).sqrt()).min(3.7)
+    let lambda = DT / DECK_DX
+    let from_a = 0.5 * lambda * (speed + ua) * left
+    let from_b = 0.5 * lambda * (speed - ub) * right
+    let flow = from_a - from_b
+    let pressure = 0.25 * lambda * GRAVITY * (left * left - right * right)
+    let px = from_a * ax - from_b * bx
+    let pz = from_a * az - from_b * bz
+    deck[DH + a] -= flow
+    deck[DH + b] += flow
+    deck[DMX + a] -= px
+    deck[DMX + b] += px
+    deck[DMZ + a] -= pz
+    deck[DMZ + b] += pz
+    let normal = if along_x { DMX } else { DMZ }
+    deck[normal + a] += pressure
+    deck[normal + b] += pressure
+    if ha == 0.0 && flow < 0.0 { deck[tile_of(a)] = 2.0 }
+    if hb == 0.0 && flow > 0.0 { deck[tile_of(b)] = 2.0 }
+}
+
+priv fn sheet_fluxes(mut deck: [f32]) {
+    for tile in 0..TILES {
+        if deck[ACTIVE + tile] != 2.0 { continue }
+        let start = tile_origin(tile)
+        for row in 0..TILE {
+            let first = start + row * DECK_W
+            for k in first..first + TILE {
+                if deck[k] <= 0.0 { continue }
+                // Visit each wet/wet face only from its lesser index. Include
+                // upstream dry neighbours even when their tile is asleep.
+                let col = k % DECK_W
+                if col > 0 && deck[k - 1] == 0.0 { transfer(mut deck, k - 1, k, true) }
+                if col + 1 < DECK_W { transfer(mut deck, k, k + 1, true) }
+                if k >= DECK_W && deck[k - DECK_W] == 0.0 { transfer(mut deck, k - DECK_W, k, false) }
+                if k + DECK_W < DECK { transfer(mut deck, k, k + DECK_W, false) }
+            }
+        }
     }
 }
 
-// Run at 30 Hz of simulation time. The boards drain slowly through the
-// joints. Tiny residual films disappear instead of spreading indefinitely.
-@export("pool_runoff")
-pub fn spread(mut deck: [f32]) -> f32 {
-    if deck.len() < 2 * DECK { return 0.0 }
-    for k in 0..DECK {
-        if deck[k] < 0.00001 { continue }
-        let x = k % DECK_W
-        let z = k / DECK_W
-        let level = deck[k] + deck_cell(x, z)
-        if x > 0 { runoff(mut deck, k, level, x - 1, z, 0.215) }
-        if x + 1 < DECK_W { runoff(mut deck, k, level, x + 1, z, 0.215) }
-        if z > 0 { runoff(mut deck, k, level, x, z - 1, 0.126) }
-        if z + 1 < DECK_H { runoff(mut deck, k, level, x, z + 1, 0.126) }
+priv fn advance_sheet(mut deck: [f32], mut f: [f32], mut jet: Jet) -> f32 {
+    sheet_fluxes(mut deck)
+    let lost: f64 = 0.0
+    let runoff: f64 = 0.0
+    let retained: f64 = 0.0
+    let drying = false
+    for tile in 0..TILES {
+        if deck[ACTIVE + tile] == 0.0 { continue }
+        let start = tile_origin(tile)
+        let state: f32 = 0.0
+        for row in 0..TILE {
+            let first = start + row * DECK_W
+            if deck[ACTIVE + tile] == 1.0 {
+                for k in first..first + TILE {
+                    let stain = (deck[STAIN + k] - DT * 0.045).max(0.0)
+                    deck[STAIN + k] = stain
+                    if stain > 0.0 {
+                        state = 1.0
+                        drying = true
+                    }
+                }
+                continue
+            }
+            let z = ((first / DECK_W).to_f32() + 0.5) * DECK_DX - 20.0
+            let joint = (std.f32.TAU * z / 0.15125).cos().max(0.0)
+            let grain = 0.5 + 0.5 * (z * 11.1 + (z * 33.77).sin()).cos()
+            for k in first..first + TILE {
+                // A tile hit by a single raindrop is mostly untouched.
+                if deck[k] == 0.0 && deck[DH + k] == 0.0 && deck[STAIN + k] == 0.0 { continue }
+                let h = (deck[k] + deck[DH + k]).max(0.0)
+                let stain = (deck[STAIN + k] - DT * 0.045).max(0.0)
+                if h > 0.0 && deck[BED + k] < 0.0 {
+                    let x = ((k % DECK_W).to_f32() + 0.5) * DECK_DX - 25.0
+                    // Across the inner lip, turn the fall into an impulse
+                    // at the receiving cell. Only receive() transfers mass.
+                    if h > 0.00006 {
+                        let fall = (0.212 - pool_surface(f, x, z)).max(0.0)
+                        let speed = (2.0 * GRAVITY * fall).sqrt()
+                        agitate(mut f, x, z, h * AREA, deck[DMX + k] / h, deck[DMZ + k] / h, speed)
+                    }
+                    receive(mut f, mut jet, x, z, h * AREA)
+                    runoff += (h * AREA).to_f64()
+                    deck[k] = 0.0
+                    deck[MX + k] = 0.0
+                    deck[MZ + k] = 0.0
+                } else if h > 0.0 {
+                    let wood = deck[BED + k] < 0.2
+                    let drain_rate = if wood { 0.022 + 0.29 * joint } else { 0.002 }
+                    let next = h - DT * (0.000021 + drain_rate * h)
+                    if next < 0.000001 { next = 0.0 }
+                    lost += (h - next).to_f64()
+                    retained += next.to_f64()
+                    // Laminar drag dominates the thin leading edge. Form
+                    // drag in the grain is larger across than along a plank.
+                    let mx = deck[MX + k] + deck[DMX + k]
+                    let mz = deck[MZ + k] + deck[DMZ + k]
+                    let inv = 1.0 / h.max(0.00001)
+                    let rough = if wood { 0.002 + 0.0035 * grain - 0.0008 * joint } else { 0.0024 }
+                    let fluid = 1.0 + DT * 0.000003 * inv * inv
+                    let drag = DT * rough * (mx * mx + mz * mz).sqrt() * inv * inv
+                    let transverse = if wood { 3.6 + 4.1 * joint } else { 1.0 }
+                    deck[MX + k] = next * (mx * inv / (fluid + drag)).clamp(-3.2, 3.2)
+                    deck[MZ + k] = next * (mz * inv / (fluid + drag * transverse)).clamp(-3.2, 3.2)
+                    deck[k] = next
+                    stain = stain.max((h * 12000.0).min(1.0))
+                    if next > 0.0 { state = 2.0 }
+                }
+                deck[DH + k] = 0.0
+                deck[DMX + k] = 0.0
+                deck[DMZ + k] = 0.0
+                deck[STAIN + k] = stain
+                if stain > 0.0 {
+                    state = state.max(1.0)
+                    drying = true
+                }
+            }
+        }
+        deck[ACTIVE + tile] = state
     }
-    let remaining: f32 = 0.0
-    for k in 0..DECK {
-        let film = deck[k] + deck[DECK + k]
-        deck[k] = (film * 0.9976 - 0.000001).max(0.0)
-        deck[DECK + k] = 0.0
-        remaining += deck[k]
-    }
-    remaining * DECK_DX * DECK_DX
+    // Carry the remainder so late microlitre losses still count.
+    let total = deck[LOST].to_f64() + deck[LOST + 1].to_f64() + lost * AREA.to_f64()
+    deck[LOST] = total.to_f32()
+    deck[LOST + 1] = (total - deck[LOST].to_f64()).to_f32()
+    let litres = jet.runoff_l.to_f64() + deck[RUNOFF_ERROR].to_f64() + runoff * 1000.0
+    jet.runoff_l = litres.to_f32()
+    deck[RUNOFF_ERROR] = (litres - jet.runoff_l.to_f64()).to_f32()
+    let volume = retained.to_f32() * AREA
+    if volume == 0.0 && drying { return 0.000000000001 }
+    volume
+}
+
+// Two conservative substeps per 90 Hz update. A positive return keeps
+// the renderer updating through the last damp footprint.
+@export("pool_drain")
+pub fn drain(mut deck: [f32], mut f: [f32], mut jet: Jet) -> f32 {
+    if deck.len() < DECK_SIZE || f.len() < SIZE { return 0.0 }
+    let _ = advance_sheet(mut deck, mut f, mut jet)
+    advance_sheet(mut deck, mut f, mut jet)
 }

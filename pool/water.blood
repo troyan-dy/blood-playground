@@ -12,7 +12,6 @@ priv const GRAVITY: f32 = 9.81
 priv const PRESSURE: u64 = CELLS
 priv const U: u64 = 2 * CELLS
 priv const V: u64 = 3 * CELLS
-priv const SIZE: u64 = 4 * CELLS
 
 @export("pool_cells")
 pub fn cells() -> u32 { CELLS.to_u32() }
@@ -22,6 +21,58 @@ pub fn width() -> u32 { WIDTH.to_u32() }
 
 @export("pool_size")
 pub fn size() -> u32 { SIZE.to_u32() }
+
+// The bulk solver has a single free surface. A corner impulse can otherwise
+// drive that surface through the floor of a shallow pool. Break a steep crest
+// into nearby cells with remaining headroom, preserving the signed integral
+// instead of clipping the water away. Reserve 6 mm for resolved short waves.
+priv const LOW: f32 = -0.314
+priv const HIGH: f32 = 0.190
+
+priv fn redistribute(mut f: [f32], k: u64, radius: u64) {
+    let target = f[k].clamp(LOW, HIGH)
+    let excess = f[k] - target
+    let side: f32 = if excess > 0.0 { 1.0 } else { -1.0 }
+    let x = k % WIDTH
+    let z = k / WIDTH
+    let x0 = std.num.max(x, radius) - radius
+    let z0 = std.num.max(z, radius) - radius
+    let x1 = std.num.min(WIDTH, x + radius + 1)
+    let z1 = std.num.min(HEIGHT, z + radius + 1)
+    let room: f64 = 0.0
+    for j in z0..z1 {
+        for i in j * WIDTH + x0..j * WIDTH + x1 {
+            room += ((target - f[i]) * side).max(0.0).to_f64()
+        }
+    }
+    if room < excess.abs().to_f64() { return }
+    let share = excess / room.to_f32()
+    for j in z0..z1 {
+        for i in j * WIDTH + x0..j * WIDTH + x1 {
+            f[PRESSURE + i] += ((target - f[i]) * side).max(0.0) * share
+        }
+    }
+    f[PRESSURE + k] -= excess
+}
+
+priv fn break_crests(mut f: [f32]) {
+    // All face fluxes are complete. Reuse the pressure plane for a Jacobi
+    // update so simultaneous impacts do not bias a resting ball to one side.
+    let radius: u64 = 3
+    while radius <= WIDTH {
+        for k in 0..CELLS { f[PRESSURE + k] = 0.0 }
+        for k in 0..CELLS {
+            if f[k] > HIGH || f[k] < LOW { redistribute(mut f, k, radius) }
+        }
+        let more = false
+        for k in 0..CELLS {
+            f[k] += f[PRESSURE + k]
+            if f[k] > HIGH || f[k] < LOW { more = true }
+        }
+        if !more { return }
+        radius *= 2
+    }
+}
 
 priv fn waves(mut f: [f32], depth: f32, damping: f32) {
     let drag = 1.0 - damping * DT
@@ -52,6 +103,7 @@ priv fn waves(mut f: [f32], depth: f32, damping: f32) {
         f[V + i] = drag * f[V + i] + pressure * (f[PRESSURE + i] - f[PRESSURE + i + WIDTH])
     }
     let flux = depth * DT / DX
+    let steep = false
     for z in 0..HEIGHT {
         let start = z * WIDTH
         for i in start..start + WIDTH {
@@ -59,8 +111,10 @@ priv fn waves(mut f: [f32], depth: f32, damping: f32) {
             let near = if z == 0 { 0.0 } else { f[V + i - WIDTH] }
             let smoothing = 0.12 * (f[PRESSURE + i] - f[i])
             f[i] += flux * (left - f[U + i] + near - f[V + i]) + smoothing
+            if f[i] > HIGH || f[i] < LOW { steep = true }
         }
     }
+    if steep { break_crests(mut f) }
 }
 
 // Apply a compact, volume-normalised source. The discrete normalisation
@@ -96,17 +150,31 @@ priv fn displace(mut f: [f32], x: f32, z: f32, radius: f32, volume: f32) {
     }
 }
 
-// A fingertip pushes down a narrow column and lifts a broader ring.
-// The two integrals cancel, even when the finger is on the pool edge.
-@export("pool_poke")
-pub fn poke(mut f: [f32], x: f32, z: f32, radius: f32, strength: f32) {
+// A broad pressure pulse has no net volume, even with a clipped footprint.
+// Wind does not directly entrain air or excite the short-wave solver.
+@export("pool_gust")
+pub fn gust(mut f: [f32], x: f32, z: f32, radius: f32, strength: f32) {
     if f.len() < SIZE { return }
     let r = radius.clamp(0.065, 0.65)
     let dx = x.clamp(-4.0, 4.0)
     let dz = z.clamp(-2.5, 2.5)
-    let volume = strength.clamp(-0.45, 0.45) * r * r
+    // A pressure footprint clipped by the wall also has less area to push.
+    let sx = 0.5 + 0.5 * ((4.0 - dx.abs()) / r).min(1.0)
+    let sz = 0.5 + 0.5 * ((2.5 - dz.abs()) / r).min(1.0)
+    let volume = strength.clamp(-0.45, 0.45) * r * r * sx * sz
     displace(mut f, dx, dz, r, -volume)
     displace(mut f, dx, dz, r * 2.25, volume)
+    if strength.abs() > 0.22 { break_crests(mut f) }
+}
+
+@export("pool_poke")
+pub fn poke(mut f: [f32], x: f32, z: f32, radius: f32, strength: f32) {
+    if f.len() < SIZE { return }
+    gust(mut f, x, z, radius, strength)
+    let r = radius.clamp(0.065, 0.65)
+    let h = strength.abs().min(0.45)
+    let speed = (2.0 * GRAVITY * h).sqrt()
+    agitate(mut f, x.clamp(-4.0, 4.0), z.clamp(-2.5, 2.5), 0.18 * r * r * h, 0.0, 0.0, speed)
 }
 
 // Two equal and opposite sheets form a travelling front with zero mean.
@@ -127,6 +195,11 @@ pub fn swell(mut f: [f32], strength: f32) {
 pub fn step(mut f: [f32], mut ball: Ball, depth: f32, damping: f32) {
     if f.len() < SIZE { return }
     let d = depth.clamp(0.45, 2.0)
+    let previous = ball.displaced
     buoyancy(mut f, mut ball, d)
-    waves(mut f, d, damping.clamp(0.0, 5.0))
+    let drag = damping.clamp(0.0, 5.0)
+    waves(mut f, d, drag)
+    wake(mut f, ball, previous)
+    carry_bubbles(mut f)
+    ripples(mut f, drag)
 }

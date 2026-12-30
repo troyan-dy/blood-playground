@@ -16,7 +16,7 @@
     <div class="pool-title">
       <h1>AQUA<span></span></h1>
       <p>Физика воды</p>
-      <span class="frame-rate" title="Отрисованных кадров в секунду"><b id="fps">—</b> FPS</span>
+      <span class="frame-rate" title="Частота кадров и фактическая скорость при высокой нагрузке"><b id="fps">—</b> FPS<span id="actualRate" hidden></span></span>
     </div>
     <div id="pool-tools" class="tools">
       <div class="playback">
@@ -24,6 +24,7 @@
         <input id="timeScale" type="range" min="0.1" max="2" step="0.05" value="0.5" aria-label="Скорость анимации">
         <output for="timeScale" id="rateVal">0,5×</output>
       </div>
+      <button class="ico" id="detail" data-icon="zoomIn" aria-pressed="false" aria-label="Приблизить место удара" title="Приблизить место удара (Z)"></button>
       <button class="ico" id="freeze" data-icon="pause" aria-label="Пауза" title="Пауза"></button>
       <button class="ico" id="clear" data-icon="reset" title="Сбросить" aria-label="Сбросить"></button>
       <button class="ico" id="options" data-icon="sliders" aria-label="Параметры" title="Параметры" aria-controls="settings" aria-expanded="false"></button>
@@ -44,12 +45,16 @@
       <div class="meta"><span>Высота гребня</span><strong id="crest"></strong></div>
       <div class="meta"><span>Скорость мяча на экране</span><strong id="ballSpeed"></strong></div>
       <div class="meta"><span>Мяч вытеснил</span><strong id="volume"></strong></div>
-      <div class="meta"><span>Сетка</span><strong>192 × 120</strong></div>
+      <div class="meta"><span>Частиц в полёте</span><strong id="particles"></strong></div>
+      <div class="meta"><span>Вода в воздухе</span><strong id="flying"></strong></div>
+      <div class="meta"><span>На настиле сейчас</span><strong id="retained"></strong></div>
+      <div class="meta"><span>Сток в бассейн</span><strong id="runoff"></strong></div>
+      <div class="meta"><span>Сетка ряби</span><strong id="fineGrid"></strong></div>
       <div class="meta"><span>Шаг расчёта</span><strong>1/180 с</strong></div>
       <button id="removeBall">Убрать мяч</button>
     </aside>
     <div class="pool-dock">
-      <div id="poured" hidden><span>В бассейн <b id="poolLitres">0 л</b></span><i></i><span>На настил <b id="deckLitres">0 л</b></span></div>
+      <div id="poured" hidden title="Куда попала вода из струи до стока с бортика"><span>В бассейн <b id="poolLitres">0 л</b></span><i></i><span>На настил <b id="deckLitres">0 л</b></span></div>
       <p class="instruction" id="instruction">Коснитесь воды или потяните и отпустите мяч</p>
       <div class="dock" role="group" aria-label="Воздействие на воду">
         <button id="pour" aria-pressed="false" title="Включить струю и удерживать мышь над водой или настилом"><span data-icon="pour"></span>Струя</button>

@@ -1,0 +1,327 @@
+namespace pool
+
+// Collision with a moving sphere. Redirect the relative normal velocity,
+// retain a sliding sheet along the surface, and send the opposite impulse
+// into the ball. A deflected parcel is still in flight, not in the pool.
+priv fn deflect(mut d: Parcel, mut b: Ball) -> bool {
+    let x = d.x - b.x
+    let y = d.y - b.y
+    let z = d.z - b.z
+    let rr = x * x + y * y + z * z
+    let radius = b.radius + d.radius
+    if b.radius <= 0.0 || rr >= radius * radius || rr <= 0.0000001 { return false }
+    let distance = rr.sqrt()
+    let nx = x / distance
+    let ny = y / distance
+    let nz = z / distance
+    let rx = d.vx - b.vx
+    let ry = d.vy - b.vy
+    let rz = d.vz - b.vz
+    let normal = (nx * rx + ny * ry + nz * rz).min(0.0)
+    let mass_ratio = d.volume / (b.density * submerged(b.radius, 2.0 * b.radius))
+    let scale = 1.0 / (1.0 + mass_ratio)
+    // Tangential drag must go to zero at grazing incidence. Otherwise
+    // water that has already hit the ball can get stuck on top of it.
+    let friction = (-0.041 * normal).min(0.3)
+    let bounce = (1.18 - friction) * normal
+    let ix = scale * (friction * rx + bounce * nx)
+    let iy = scale * (friction * ry + bounce * ny)
+    let iz = scale * (friction * rz + bounce * nz)
+    b.vx += ix * mass_ratio
+    b.vy += iy * mass_ratio
+    b.vz += iz * mass_ratio
+    d.vx -= ix
+    d.vy -= iy
+    d.vz -= iz
+    d.x = b.x + nx * radius
+    d.y = b.y + ny * radius
+    d.z = b.z + nz * radius
+    if d.kind == PRIMARY {
+        d.kind = DEFLECTED
+        d.neighbours = 0.0
+    }
+    true
+}
+
+priv fn eject(x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, volume: f32, kind: f32) -> Parcel {
+    let r = drop_radius(volume)
+    let start = y + r
+    Parcel {
+        x: x, y: start, z: z, radius: r
+        old_x: x, old_y: start, old_z: z, kind: kind
+        vx: vx, vy: vy, vz: vz, volume: volume
+    }
+}
+
+// Subgrid impact model. Split, don't duplicate, the incident volume.
+// The sheet takes a fraction of the incoming kinetic energy. A small fast
+// fraction leaves as spray, while most ejecta land close to the impact.
+// Azimuth is biased outwards relative to the local jet footprint.
+priv fn bounce(mut jet: Jet, mut p: [Parcel], index: u64, d: Parcel, height: f32, solid: bool) -> f32 {
+    let speed = (-d.vy).clamp(0.0, 12.0)
+    if index >= SPRAY_LIMIT || speed < 1.25 { return 0.0 }
+    let split = uniform(mut jet)
+    if split < 0.59 { return 0.0 }
+    let fine = split > 0.76
+    let fraction: f32 = if fine { 0.018 + 0.059 * uniform(mut jet) } else { 0.105 + 0.16 * uniform(mut jet) }
+    let volume = d.volume * fraction
+    let a = std.f32.TAU * uniform(mut jet)
+    let dx = (d.x - jet.hit_x).clamp(-0.06, 0.06) + a.cos() * 0.035
+    let dz = (d.z - jet.hit_z).clamp(-0.06, 0.06) + a.sin() * 0.035
+    let norm = (dx * dx + dz * dz + 0.000001).sqrt()
+    let u = dx / norm
+    let v = dz / norm
+    let scatter = uniform(mut jet)
+    let radial = speed * (0.077 + 0.235 * scatter) * (if solid { 1.15 } else { 0.79 })
+    let loft = uniform(mut jet)
+    let up = speed * (0.073 + loft * loft * (if fine { 0.373 } else { 0.188 }))
+    let jump: f32 = if solid { 0.74 } else { 1.05 }
+    let ox = d.x + u * 0.018
+    let oz = d.z + v * 0.018
+    // Keep the birth point on the impact side of a step. A droplet can
+    // subsequently clear the lip, but cannot start inside solid stone.
+    let obstacle = deck_height(ox, oz)
+    if obstacle > 0.0 && obstacle > height {
+        ox = d.x
+        oz = d.z
+    }
+    p[index] = eject(ox, height, oz,
+        d.vx * 0.28 + u * radial, up * jump, d.vz * 0.28 + v * radial, volume, SPRAY)
+    volume
+}
+
+// A plunging jet entrains water from the crater wall. A hard surface
+// instead redirects some of the incident flow. Give the crown a finite
+// thickness and let its neighbours exchange momentum and break apart.
+priv fn redirect(mut f: [f32], mut jet: Jet, mut p: [Parcel], index: u64,
+    d: Parcel, surface: f32, solid: bool) -> f32 {
+    let speed = (-d.vy).clamp(0.0, 12.0)
+    if index >= SPRAY_LIMIT || speed < 3.0 { return 0.0 }
+    let dx = d.x - jet.hit_x
+    let dz = d.z - jet.hit_z
+    let spread = 0.012 + jet.aperture * 0.29
+    let seed = uniform(mut jet) * std.f32.TAU
+    let x = dx + seed.cos() * spread
+    let z = dz + seed.sin() * spread
+    let mag = (x * x + z * z + 0.0000001).sqrt()
+    let u = x / mag
+    let v = z / mag
+    // Pressure varies coherently across each lobe, so narrow liquid
+    // tongues emerge instead of an isotropic cloud of independent dots.
+    let a = (4.7 * u + 2.8 * v + 17.0 * jet.clock).sin()
+    let b = (8.4 * v - 4.1 * u - 31.0 * jet.clock).cos()
+    let energy = 0.90 + 0.21 * a + 0.16 * b + 0.12 * uniform(mut jet)
+    let r = if solid { 0.017 } else { 0.041 }
+    let ox = d.x + u * r
+    let oz = d.z + v * r
+    if deck_height(ox, oz) != deck_height(d.x, d.z) { return 0.0 }
+    let normal = speed * energy * (if solid { 0.114 } else { 0.182 })
+    let lateral = speed * (if solid { 0.204 } else { 0.085 }) * (0.84 + 0.42 * uniform(mut jet))
+    let vx = lateral * u + 0.167 * d.vx
+    let vz = lateral * v + 0.167 * d.vz
+    if solid {
+        let part = d.volume * 0.385
+        p[index] = eject(ox, surface, oz, vx, normal, vz, part, SHEET)
+        return part
+    }
+    let part = d.volume * (0.78 + 0.044 * speed)
+    let y = pool_surface(f, ox, oz)
+    p[index] = eject(ox, y, oz, vx, normal, vz, part, LIFTED)
+    displace(mut f, ox, oz, 0.134, -part)
+    -part
+}
+
+// A pressure impulse creates a hollow and raised rim without adding mass.
+// Deposited water is accounted for separately, once, at the actual contact.
+priv fn land(mut f: [f32], mut deck: [f32], mut jet: Jet, d: Parcel, volume: f32, solid: bool) {
+    let speed = (-d.vy).clamp(0.0, 14.0)
+    let x = d.x
+    let z = d.z
+    if solid {
+        jet.landed_on_deck = 1.0
+        if from_pool(d.kind) {
+            jet.spill_l += volume * 1000.0
+        } else {
+            meter(mut jet.deck_l, mut jet.deck_error, volume * 1000.0)
+            if d.kind == RAIN { jet.rain_deck_l += volume * 1000.0 }
+        }
+        deposit(mut deck, x, z, volume, d.vx, d.vz, speed)
+        return
+    }
+    if from_pool(d.kind) {
+        displace(mut f, x, z, 0.086, volume)
+    } else {
+        receive(mut f, mut jet, x, z, volume)
+    }
+    if d.kind == RAIN {
+        jet.rain_pool_l += volume * 1000.0
+        rain_contact(mut f, x, z, speed, volume)
+        return
+    }
+    let impulse = d.volume * speed * 0.82
+    let width: f32 = if d.kind >= SPRAY { 0.081 } else { 0.151 }
+    displace(mut f, x, z, width, -impulse)
+    let rim_x = (x + d.vx * 0.015).clamp(-4.0, 4.0)
+    let rim_z = (z + d.vz * 0.015).clamp(-2.5, 2.5)
+    displace(mut f, rim_x, rim_z, width * 2.4, impulse)
+    agitate(mut f, x, z, d.volume, d.vx, d.vz, speed)
+}
+
+// Low secondary drops cannot travel through a vertical face and reappear
+// on top of the coping. Only a drop that clears the edge can cross it.
+priv fn curb(mut d: Parcel) {
+    if d.y >= 0.212 || d.old_y >= 0.212 { return }
+    if d.old_x.abs() < 4.0 && d.old_z.abs() < 2.5 {
+        if d.x.abs() >= 4.0 {
+            d.x = d.x.clamp(-3.998, 3.998)
+            d.vx *= -0.22
+        }
+        if d.z.abs() >= 2.5 {
+            d.z = d.z.clamp(-2.498, 2.498)
+            d.vz *= -0.22
+        }
+    } else if d.x.abs() < 4.375 && d.z.abs() < 2.875 {
+        if d.old_x.abs() >= 4.375 {
+            d.x = if d.old_x > 0.0 { 4.376 } else { -4.376 }
+            d.vx *= -0.22
+        }
+        if d.old_z.abs() >= 2.875 {
+            d.z = if d.old_z > 0.0 { 2.876 } else { -2.876 }
+            d.vz *= -0.22
+        }
+    }
+}
+
+priv fn collide(mut f: [f32], mut b: Ball, mut deck: [f32], mut jet: Jet,
+    mut p: [Parcel], count: u64) -> u64 {
+    let write: u64 = 0
+    let end = count
+    for i in 0..count {
+        let d = p[i]
+        if d.kind == RISING {
+            // The submerged part of a splash still belongs to the pool.
+            // Only a parcel that actually breaches the moving surface
+            // transfers its mass out of the shallow-water grid.
+            if d.vy <= 0.0 || deck_height(d.x, d.z) > 0.0 { continue }
+            let level = pool_surface(f, d.x, d.z)
+            if d.y < level {
+                p[write] = d
+                write += 1
+                continue
+            }
+            d.kind = LIFTED
+            d.age = 0.0
+            d.y = level + d.radius
+            d.old_y = level
+            displace(mut f, d.x, d.z, 0.091, -d.volume)
+            p[write] = d
+            write += 1
+            continue
+        }
+        if b.radius > 0.0 && d.y > -0.3 {
+            let _ = deflect(mut d, mut b)
+        }
+        if d.y < 0.6 {
+            curb(mut d)
+            // Classify *after* resolving contact: a ball at the wall can
+            // redirect part of the stream onto the coping in this step.
+            d.x = d.x.clamp(-24.97, 24.97)
+            d.z = d.z.clamp(-19.97, 19.97)
+            let floor = deck_height(d.x, d.z)
+            let solid = floor > 0.0
+            let surface = if solid { floor + film_at(deck, d.x, d.z) } else { pool_surface(f, d.x, d.z) }
+            if d.y <= surface + d.radius {
+                let shed: f32 = 0.0
+                if d.kind < SPRAY {
+                    jet.impact += d.volume * 1000.0 / DT
+                    if (d.x - jet.hit_x).abs() + (d.z - jet.hit_z).abs() > 0.24 {
+                        jet.hit_x = d.x
+                        jet.hit_z = d.z
+                    }
+                    jet.hit_x += (d.x - jet.hit_x) * 0.042
+                    jet.hit_z += (d.z - jet.hit_z) * 0.042
+                    jet.hit_y = surface
+                    shed = bounce(mut jet, mut p, end, d, surface, solid)
+                    if shed > 0.0 { end += 1 }
+                    let part = redirect(mut f, mut jet, mut p, end, d, surface, solid)
+                    if part != 0.0 {
+                        end += 1
+                        shed += part.max(0.0)
+                    }
+                }
+                land(mut f, mut deck, mut jet, d, d.volume - shed, solid)
+                continue
+            }
+        }
+        let next = fragment(mut jet, mut p, end, d)
+        if next > end {
+            end = next
+            continue
+        }
+        p[write] = d
+        write += 1
+    }
+    // Newly ejected water is left at its origin until the next fixed step.
+    for i in count..end {
+        p[write] = p[i]
+        write += 1
+    }
+    write
+}
+
+// The impulse accelerates a shell of water at different immersion depths.
+// Faster tips breach first. Slower parcels rise behind them or stay submerged.
+priv fn crown(mut f: [f32], mut jet: Jet, mut p: [Parcel], first: u64,
+    x: f32, z: f32, radius: f32, speed: f32) -> u64 {
+    if first >= SPRAY_LIMIT { return first }
+    let count = std.num.min(SPRAY_LIMIT - first, (radius * speed * 4050.0).to_u64())
+    let phase = std.f32.TAU * uniform(mut jet)
+    for i in 0..count {
+        let a = i.to_f32() * 2.39996323
+        let u = a.cos()
+        let v = a.sin()
+        let lobe = 0.77 + 0.16 * (a * 7.0 + phase).sin() + 0.11 * (a * 11.0).cos()
+        let band = uniform(mut jet)
+        let r = radius * (0.97 + 0.1 * band + 0.066 * (3.0 * a + phase).sin())
+        let ox = (x + u * r).clamp(-3.997, 3.997)
+        let oz = (z + v * r).clamp(-2.497, 2.497)
+        let y = pool_surface(f, ox, oz) - radius * (0.52 * (1.0 - band) + 0.018 * uniform(mut jet))
+        let radial = speed * (0.19 + 0.095 * (a * 4.0 - phase).cos() + 0.05 * uniform(mut jet))
+        let w = uniform(mut jet)
+        let volume = 0.0000012 + 0.0000011 * w * w
+        let vy = speed * lobe * (0.62 + 0.36 * band + 0.15 * uniform(mut jet))
+        p[first + i] = eject(ox, y, oz, u * radial, vy, v * radial, volume, RISING)
+    }
+    jet.rising += count.to_f32()
+    first + count
+}
+
+@export("pool_splash")
+pub fn splash(mut f: [f32], mut jet: Jet, mut p: [Parcel], x: f32, z: f32, radius: f32, strength: f32) {
+    if f.len() < SIZE || p.len() < CAPACITY { return }
+    let r = radius.clamp(0.065, 0.65)
+    let cx = x.clamp(-4.0, 4.0)
+    let cz = z.clamp(-2.5, 2.5)
+    let speed = (2.0 * GRAVITY * strength.abs().min(0.45) * 2.8).sqrt()
+    poke(mut f, cx, cz, r, strength)
+    let count = crown(mut f, mut jet, mut p, jet.active.to_u64(), cx, cz, r * 0.7, speed)
+    jet.active = count.to_f32()
+}
+
+// Falling rain has its own mass and flight time. It does not excite the
+// free surface or wet a plank until it actually arrives there.
+@export("pool_rain")
+pub fn rain(mut jet: Jet, mut p: [Parcel], wind: f32) {
+    let first = jet.active.to_u64()
+    if p.len() < CAPACITY || first + 3 >= SPRAY_LIMIT { return }
+    for i in first..first + 3 {
+        let x = 11.6 * (uniform(mut jet) - 0.5)
+        let z = 8.0 * (uniform(mut jet) - 0.5)
+        let r = 0.00115 + 0.00143 * uniform(mut jet)
+        let volume = 4.0 * std.f32.PI / 3.0 * r * r * r
+        let drift = (0.7 + 0.6 * uniform(mut jet)) * wind.clamp(0.0, 1.0)
+        p[i] = eject(x, 3.2, z, drift, -4.1 - 1770.0 * r, drift * 0.46, volume, RAIN)
+        jet.flight_l += volume * 1000.0
+    }
+    jet.active = (first + 3).to_f32()
+}

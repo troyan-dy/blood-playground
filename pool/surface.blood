@@ -1,0 +1,350 @@
+namespace pool
+
+// Two surface phenomena ride on the long waves in water.blood. A shallow,
+// aerated layer carries impact momentum and foam away from its source.
+// Short ripples use a finer mesh and a different dispersion relation.
+priv const AIR: u64 = 4 * CELLS
+priv const DRIFT_X: u64 = AIR + CELLS
+priv const DRIFT_Z: u64 = DRIFT_X + CELLS
+priv const TRANSFER: u64 = DRIFT_Z + CELLS
+priv const SCALE: u64 = 2
+priv const RW: u64 = WIDTH * SCALE
+priv const RH: u64 = HEIGHT * SCALE
+priv const RC: u64 = RW * RH
+priv const RDX: f32 = DX / 2.0
+priv const RIPPLE: u64 = TRANSFER + 3 * CELLS
+priv const RV: u64 = RIPPLE + RC
+priv const NEXT: u64 = RV + RC
+priv const CURL: u64 = NEXT + RC
+priv const AIR_BOX: u64 = CURL + CELLS
+priv const RIPPLE_BOX: u64 = AIR_BOX + 4
+priv const SIZE: u64 = RIPPLE_BOX + 4
+
+@export("pool_aeration")
+pub fn aeration_offset() -> u32 { AIR.to_u32() }
+
+@export("pool_ripple")
+pub fn ripple_offset() -> u32 { RIPPLE.to_u32() }
+
+@export("pool_ripple_scale")
+pub fn ripple_scale() -> u32 { SCALE.to_u32() }
+
+// Compact bounds on each active patch keep a quiet pool cheap. Both
+// stencils move values by at most one cell per step. Include that halo
+// before each step, then rebuild the bounds from its nonzero output.
+@derive(Copy)
+priv struct Patch {
+    x0: u64
+    x1: u64
+    z0: u64
+    z1: u64
+}
+
+priv fn cover(mut f: [f32], box: u64, x0: u64, x1: u64, z0: u64, z1: u64) {
+    if f[box + 1] == 0.0 {
+        f[box] = x0.to_f32()
+        f[box + 1] = x1.to_f32()
+        f[box + 2] = z0.to_f32()
+        f[box + 3] = z1.to_f32()
+    } else {
+        f[box] = f[box].min(x0.to_f32())
+        f[box + 1] = f[box + 1].max(x1.to_f32())
+        f[box + 2] = f[box + 2].min(z0.to_f32())
+        f[box + 3] = f[box + 3].max(z1.to_f32())
+    }
+}
+
+priv fn halo(mut f: [f32], box: u64, w: u64, h: u64) -> Patch {
+    let area = Patch {
+        x0: (f[box] - 1.0).to_u64()
+        x1: std.num.min(w, (f[box + 1] + 1.0).to_u64())
+        z0: (f[box + 2] - 1.0).to_u64()
+        z1: std.num.min(h, (f[box + 3] + 1.0).to_u64())
+    }
+    f[box + 1] = 0.0
+    area
+}
+
+priv fn layer_height(f: [f32], first: u64, w: u64, h: u64, x: f32, z: f32) -> f32 {
+    let cx = x.clamp(0.0, (w - 1).to_f32())
+    let cz = z.clamp(0.0, (h - 1).to_f32())
+    let i = std.num.min(cx.to_u64(), w - 2)
+    let j = std.num.min(cz.to_u64(), h - 2)
+    let k = first + j * w + i
+    let a = cx - i.to_f32()
+    let b = cz - j.to_f32()
+    let near = f[k] + (f[k + 1] - f[k]) * a
+    let far = f[k + w] + (f[k + w + 1] - f[k + w]) * a
+    near + (far - near) * b
+}
+
+priv fn pool_surface(f: [f32], x: f32, z: f32) -> f32 {
+    let cx = x + 4.0
+    let cz = z + 2.5
+    let base = layer_height(f, 0, WIDTH, HEIGHT, cx / DX - 0.5, cz / DX - 0.5)
+    let detail = layer_height(f, RIPPLE, RW, RH, cx / RDX - 0.5, cz / RDX - 0.5)
+    (base + detail).clamp(-0.32, 0.196)
+}
+
+// An impulse displaces the skin down at the impact and up at the lip.
+// Subtract the footprint's own weighted mean radius squared so the
+// short-wave field has zero net source even at the edge or a corner.
+priv fn ring(mut f: [f32], x: f32, z: f32, speed: f32, volume: f32, rain: bool) {
+    let cx = (x + 4.0) / RDX - 0.5
+    let cz = (z + 2.5) / RDX - 0.5
+    let x0 = (cx - 3.0).to_u64()
+    let z0 = (cz - 3.0).to_u64()
+    let x1 = std.num.min((cx + 4.0).to_u64(), RW)
+    let z1 = std.num.min((cz + 4.0).to_u64(), RH)
+    let sum: f32 = 0.0
+    let weighted: f32 = 0.0
+    let m0: f32 = 0.0
+    let m1: f32 = 0.0
+    let m2: f32 = 0.0
+    for j in z0..z1 {
+        let dz = j.to_f32() - cz
+        for i in x0..x1 {
+            let dx = i.to_f32() - cx
+            let d = (dx * dx + dz * dz) / 9.0
+            let w = (1.0 - d).max(0.0)
+            sum += w * w
+            weighted += w * w * d
+            if rain {
+                let square = w * w * w * w
+                m0 += square
+                m1 += square * d
+                m2 += square * d * d
+            }
+        }
+    }
+    if sum == 0.0 { return }
+    cover(mut f, RIPPLE_BOX, x0, x1, z0, z1)
+    let mean = weighted / sum
+    let impulse = if rain {
+        // A resolved rain impact drives the short mode directly. Use
+        // integral(v² dA) / k = 0.02 V speed² for its initial velocity,
+        // i.e. 2% of the isolated drop's kinetic energy in this band.
+        // The integral includes the actual clipped shape at walls.
+        let norm = 16.0 * (m2 - 2.0 * mean * m1 + mean * mean * m0)
+        speed * DT * (0.02 * WAVE_NUMBER * volume / (norm.max(0.001) * RDX * RDX)).sqrt()
+    } else {
+        // In a continuous stream many parcels hit the same location each
+        // tick. Sum their momentum before the short-wave propagation step.
+        volume * speed * 0.004 * WAVE_NUMBER * DT / (sum * RDX * RDX)
+    }
+    let kick = impulse.min(0.0018)
+    for j in z0..z1 {
+        let dz = j.to_f32() - cz
+        for i in x0..x1 {
+            let dx = i.to_f32() - cx
+            let d = (dx * dx + dz * dz) / 9.0
+            let w = (1.0 - d).max(0.0)
+            f[RV + j * RW + i] += kick * w * w * (d - mean) * 4.0
+        }
+    }
+}
+
+// Drop mass is accounted for by the same receiver as the jet. There is
+// no persistent whitewater source at the scale of a single raindrop.
+priv fn rain_contact(mut f: [f32], x: f32, z: f32, speed: f32, volume: f32) {
+    if speed > 0.0 && volume > 0.0 { ring(mut f, x, z, speed, volume, true) }
+}
+
+// Called at contact, not at the pointer position. volume is m³ and speed
+// is downward speed in m/s. The momentum normal to the surface creates a
+// radial current, tangential momentum pushes a plume downstream. Only
+// sufficiently energetic impacts entrain air. Neither field adds water.
+priv fn agitate(mut f: [f32], x: f32, z: f32, volume: f32, vx: f32, vz: f32, speed: f32) {
+    if volume <= 0.0 || speed <= 0.0 { return }
+    ring(mut f, x, z, speed, volume, false)
+    let cx = (x + 4.0) / DX - 0.5
+    let cz = (z + 2.5) / DX - 0.5
+    let x0 = (cx - 3.5).to_u64()
+    let z0 = (cz - 3.5).to_u64()
+    let x1 = std.num.min((cx + 4.5).to_u64(), WIDTH)
+    let z1 = std.num.min((cz + 4.5).to_u64(), HEIGHT)
+    if x0 >= x1 || z0 >= z1 { return }
+    // Scale entrainment with kinetic energy above a 1.2 m/s threshold.
+    // The core entrains air, the broader rim carries momentum.
+    let air = volume * (speed * speed - 1.44).max(0.0) * 72.0
+    // Gentle vertical raindrops excite short waves but no visible foam.
+    // Avoid expanding the bubble pass across the whole pool for those.
+    if air == 0.0 && vx == 0.0 && vz == 0.0 { return }
+    cover(mut f, AIR_BOX, x0, x1, z0, z1)
+    let impulse = volume * 236.0
+    for j in z0..z1 {
+        let dz = (j.to_f32() - cz) / 3.5
+        for i in x0..x1 {
+            let dx = (i.to_f32() - cx) / 3.5
+            let w = (1.0 - dx * dx - dz * dz).max(0.0)
+            let k = j * WIDTH + i
+            let a = f[AIR + k]
+            let w2 = w * w
+            let w4 = w2 * w2
+            f[AIR + k] += (1.0 - a) * (air * w4 * w2).min(1.0)
+            let force = impulse * w4
+            f[DRIFT_X + k] += force * (2.1 * speed * dx + 1.45 * vx)
+            f[DRIFT_Z + k] += force * (2.1 * speed * dz + 1.45 * vz)
+        }
+    }
+}
+
+// Integrate along the contact line while the sphere crosses the surface.
+// A translating floating ball also sheds a pair of trails at its shoulders.
+priv fn wake(mut f: [f32], b: Ball, previous: f32) {
+    if b.radius <= 0.0 { return }
+    let speed = (b.vx * b.vx + b.vz * b.vz).sqrt()
+    if speed < 0.38 && b.vy.abs() < 0.26 { return }
+    let y = b.y - pool_surface(f, b.x, b.z)
+    let r2 = b.radius * b.radius - y * y
+    if r2 <= 0.0 { return }
+    let r = r2.sqrt()
+    if b.vy.abs() >= 0.26 {
+        let amount = (b.displaced - previous).abs() / 16.0
+        for i in 0..16 {
+            let angle = i.to_f32() * (std.f32.TAU / 16.0)
+            let dx = angle.cos()
+            let dz = angle.sin()
+            let radial = -b.vy * 0.6
+            agitate(mut f, b.x + r * dx, b.z + r * dz, amount,
+                b.vx + radial * dx, b.vz + radial * dz, b.vy.abs())
+        }
+    }
+    if speed >= 0.38 {
+        let x = -b.vz * r / speed
+        let z = b.vx * r / speed
+        let amount = 0.016 * r * speed * DT
+        agitate(mut f, b.x + x, b.z + z, amount, b.vx, b.vz, speed)
+        agitate(mut f, b.x - x, b.z - z, amount, b.vx, b.vz, speed)
+    }
+}
+
+// Use one equal and opposite flux on each interior face. An upwind
+// transport step carries both the entrained air and the surface drift.
+// Outflow per cell is bounded by 4 * (1.35 * DT / DX + .04) = .88.
+priv fn bubble_flux(mut f: [f32], i: u64, j: u64, velocity: f32) {
+    let courant = velocity.clamp(-1.35, 1.35) * DT / DX
+    let a = courant.max(0.0)
+    let b = (-courant).max(0.0)
+    let air = f[AIR + i] * (a + 0.009) - f[AIR + j] * (b + 0.009)
+    let x = f[DRIFT_X + i] * (a + 0.04) - f[DRIFT_X + j] * (b + 0.04)
+    let z = f[DRIFT_Z + i] * (a + 0.04) - f[DRIFT_Z + j] * (b + 0.04)
+    f[TRANSFER + i] -= air
+    f[TRANSFER + j] += air
+    f[TRANSFER + CELLS + i] -= x
+    f[TRANSFER + CELLS + j] += x
+    f[TRANSFER + 2 * CELLS + i] -= z
+    f[TRANSFER + 2 * CELLS + j] += z
+}
+
+// Counter the loss of small eddies to upwinding. The curl comes entirely
+// from resolved surface motion. Confinement tapers off as the foam bursts.
+priv fn eddies(mut f: [f32], patch: Patch) {
+    let x0 = std.num.max(patch.x0, 1)
+    let x1 = std.num.min(patch.x1, WIDTH - 1)
+    let z0 = std.num.max(patch.z0, 1)
+    let z1 = std.num.min(patch.z1, HEIGHT - 1)
+    for j in z0..z1 {
+        let start = j * WIDTH
+        for i in start + x0..start + x1 {
+            let z = f[DRIFT_Z + i + 1] - f[DRIFT_Z + i - 1]
+            let x = f[DRIFT_X + i + WIDTH] - f[DRIFT_X + i - WIDTH]
+            f[CURL + i] = (z - x) * 0.5
+        }
+    }
+    for j in z0..z1 {
+        let start = j * WIDTH
+        for i in start + x0..start + x1 {
+            if f[AIR + i] < 0.005 { continue }
+            let dx = f[CURL + i + 1].abs() - f[CURL + i - 1].abs()
+            let dz = f[CURL + i + WIDTH].abs() - f[CURL + i - WIDTH].abs()
+            let impulse = 0.36 * f[AIR + i] * f[CURL + i] / (dx * dx + dz * dz + 0.00001).sqrt()
+            f[DRIFT_X + i] += impulse * dz
+            f[DRIFT_Z + i] -= impulse * dx
+        }
+    }
+}
+
+priv fn carry_bubbles(mut f: [f32]) {
+    if f[AIR_BOX + 1] == 0.0 { return }
+    let patch = halo(mut f, AIR_BOX, WIDTH, HEIGHT)
+    eddies(mut f, patch)
+    for j in patch.z0..patch.z1 {
+        let start = j * WIDTH
+        for i in start + patch.x0..start + patch.x1 - 1 {
+            let u = f[U + i] + (f[DRIFT_X + i] + f[DRIFT_X + i + 1]) * 0.5
+            bubble_flux(mut f, i, i + 1, u)
+        }
+    }
+    for j in patch.z0..patch.z1 - 1 {
+        let start = j * WIDTH
+        for i in start + patch.x0..start + patch.x1 {
+            let v = f[V + i] + (f[DRIFT_Z + i] + f[DRIFT_Z + i + WIDTH]) * 0.5
+            bubble_flux(mut f, i, i + WIDTH, v)
+        }
+    }
+    for j in patch.z0..patch.z1 {
+        let start = j * WIDTH
+        let first = start + patch.x1
+        let last = start
+        for i in start + patch.x0..start + patch.x1 {
+            // Bubbles burst and momentum is lost to the deeper, slower fluid.
+            let a = f[AIR + i] + f[TRANSFER + i]
+            let x = f[DRIFT_X + i] + f[TRANSFER + CELLS + i]
+            let z = f[DRIFT_Z + i] + f[TRANSFER + 2 * CELLS + i]
+            f[AIR + i] = (a * (1.0 - 1.9 * DT) - 0.000002).clamp(0.0, 1.0)
+            let moving = x.abs() + z.abs() > 0.00000001
+            let drag: f32 = if moving { 1.0 - 3.6 * DT } else { 0.0 }
+            f[DRIFT_X + i] = x.clamp(-1.35, 1.35) * drag
+            f[DRIFT_Z + i] = z.clamp(-1.35, 1.35) * drag
+            f[TRANSFER + i] = 0.0
+            f[TRANSFER + CELLS + i] = 0.0
+            f[TRANSFER + 2 * CELLS + i] = 0.0
+            if moving || f[AIR + i] != 0.0 {
+                first = std.num.min(first, i)
+                last = i + 1
+            }
+        }
+        if first < last { cover(mut f, AIR_BOX, first - start, last - start, j, j + 1) }
+    }
+}
+
+// Short gravity waves travel much slower than sqrt(g * pool_depth).
+// Linearise omega² = g |k| around a 14 cm wavelength as a function
+// of k². The resulting local equation matches phase AND group velocity
+// at that wavelength. Reflecting walls mirror the height at each edge.
+priv const WAVE_NUMBER: f32 = 45.0
+priv fn ripples(mut f: [f32], damping: f32) {
+    if f[RIPPLE_BOX + 1] == 0.0 { return }
+    let patch = halo(mut f, RIPPLE_BOX, RW, RH)
+    let retain = 1.0 - DT * (2.1 + damping)
+    let spring = GRAVITY * WAVE_NUMBER * DT * DT * 0.5
+    let gradient = GRAVITY * DT * DT / (2.0 * WAVE_NUMBER * RDX * RDX)
+    for j in patch.z0..patch.z1 {
+        let start = j * RW
+        let end = start + RW
+        let first = start + patch.x0
+        let last = start + patch.x1
+        for i in first..last {
+            let k = RIPPLE + i
+            let h = f[k]
+            let left = if i == start { h } else { f[k - 1] }
+            let right = if i + 1 == end { h } else { f[k + 1] }
+            let back = if j == 0 { h } else { f[k - RW] }
+            let front = if j + 1 == RH { h } else { f[k + RW] }
+            let lap = (left - h) + (right - h) + (back - h) + (front - h)
+            let v = f[RV + i] * retain + gradient * lap - spring * h
+            let next = h + v + 0.008 * lap
+            let moving = next.abs() + v.abs() > 0.0000000001
+            f[RV + i] = if moving { v } else { 0.0 }
+            f[NEXT + i] = if moving { next } else { 0.0 }
+        }
+        while first < last && f[RV + first] == 0.0 && f[NEXT + first] == 0.0 { first += 1 }
+        while last > first && f[RV + last - 1] == 0.0 && f[NEXT + last - 1] == 0.0 { last -= 1 }
+        if first < last { cover(mut f, RIPPLE_BOX, first - start, last - start, j, j + 1) }
+    }
+    for j in patch.z0..patch.z1 {
+        let start = j * RW
+        for i in start + patch.x0..start + patch.x1 { f[RIPPLE + i] = f[NEXT + i] }
+    }
+}

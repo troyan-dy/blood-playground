@@ -25,7 +25,9 @@ const pages = process.argv.length > 2 ? process.argv.slice(2) : ["game","pool","
 if (pages.some(n=>!["game","pool","lab"].includes(n))) throw new Error("Unknown entry point");
 const files={
   game:["game/rider.blood","game/course.blood","game/exports.blood","game/demo.blood","game/rider_tests.blood"],
-  pool:["pool/water.blood","pool/ball.blood","pool/jet.blood","pool/deck.blood","pool/water_tests.blood"],
+  pool:["pool/jet.blood","pool/particles.blood","pool/impact.blood","pool/deck.blood",
+    "pool/water.blood","pool/surface.blood","pool/ball.blood","pool/water_tests.blood",
+    "pool/particles_tests.blood","pool/deck_tests.blood","pool/surface_tests.blood"],
   lab:["server/api.blood","server/work.blood","server/main.blood","server/preview.blood","server/bench.blood","server/api_tests.blood"]
 };
 await Promise.all(pages.map(async name=>{

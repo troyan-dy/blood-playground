@@ -6,7 +6,7 @@ import {pathToFileURL} from "node:url";
 import {resolve} from "node:path";
 
 const root="http://127.0.0.1:8787";
-const args=["--enable-gpu","--disable-background-timer-throttling"];
+const args=["--enable-gpu","--disable-background-timer-throttling","--disable-gpu-shader-disk-cache"];
 if(process.platform==="win32")args.push("--use-angle=d3d11");
 const browser=await chromium.launch({channel:process.env.BROWSER_CHANNEL||"chrome",headless:true,args});
 const errors=[];
@@ -104,7 +104,7 @@ async function game(){
 }
 
 async function pool(){
-  const p=await open("/pool");
+  const p=process.argv.includes("--offline")?await open("pool",false,true):await open("/pool");
   await p.waitForSelector("#splash:visible");
   await sleepForFrame(p);
   await shot(p,"pool");
@@ -228,8 +228,41 @@ async function portable(){
   await sleepForFrame(p);await shot(p,"file-pool");
   await p.close();
 }
+async function pouring(){
+  const p=await open("pool",false,true);
+  await p.waitForSelector("#pour:visible");
+  await p.click("#pour");
+  const litres=id=>p.waitForFunction(id=>parseFloat(document.getElementById(id).textContent)>2,id);
+  // Visible top of the near coping, in front of the zero-height water plane.
+  await p.mouse.move(606,657);await p.mouse.down();
+  await litres("deckLitres");
+  await p.keyboard.press("z");
+  assert.equal(await p.getAttribute("#detail","aria-pressed"),"true");
+  await p.mouse.up();
+  await p.click("#freeze");
+  const first=await p.screenshot({clip:{x:470,y:230,width:500,height:400}});
+  await sleepForFrame(p);
+  assert.ok(first.equals(await p.screenshot({clip:{x:470,y:230,width:500,height:400}})),"paused spray drifted");
+  await p.mouse.move(720,440);await p.mouse.wheel(0,-240);
+  await sleepForFrame(p);
+  assert.ok(!first.equals(await p.screenshot({clip:{x:470,y:230,width:500,height:400}})),"zoom did not move the camera");
+  await p.click("#detail");await p.click("#freeze");
+  await p.mouse.move(680,480);await p.mouse.down();await litres("poolLitres");
+  await p.mouse.up();await p.click("#options");
+  await p.waitForFunction(()=>parseInt(document.getElementById("particles").textContent)===0);
+  assert.ok(parseFloat(await p.textContent("#retained"))>0);
+  await p.click("#clear");
+  await p.waitForFunction(()=>parseFloat(document.getElementById("retained").textContent)===0);
+  assert.equal(await p.getAttribute("#detail","aria-pressed"),"false");
+  await p.close();
+  const phone=await open("pool",true,true);
+  await phone.tap("#pour");await phone.touchscreen.tap(188,486);await phone.waitForFunction(()=>parseFloat(document.getElementById("poolLitres").textContent)>0);
+  await phone.tap("#detail");await sleepForFrame(phone);
+  assert.equal(await phone.getAttribute("#detail","aria-pressed"),"true");
+  await phone.close();
+}
 try{
-  for(const fn of [game,pool,lab,small,portable,exhibition]){
+  for(const fn of [game,pool,lab,small,portable,pouring,exhibition]){
     const filter=process.argv[2];
     if(filter&&!filter.startsWith("-")&&filter!==fn.name)continue;
     await fn();

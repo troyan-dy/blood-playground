@@ -31,3 +31,25 @@ test("pause discards wall time and restores interpolation at the same point",()=
   assert.equal(clock.advance(60_050,.1),1);
   assert.equal(clock.advance(70_000,2),36);
 });
+
+test("overload bounds catch-up, reports real speed and recovers without fast-forward",()=>{
+  const clock=new PoolClock();
+  clock.advance(0,2);clock.rendered(0);
+  for(let i=1;i<=60;i++){
+    const n=clock.advance(i*20,2);
+    clock.measured(n,n*7);
+    clock.rendered(i*20);
+    if(i>10)assert.equal(n,2);
+  }
+  assert.equal(clock.fps,50);
+  assert.ok(Math.abs(clock.speed-100/HZ)<.001);
+  for(let i=1;i<=60;i++){
+    const n=clock.advance(1200+i*20,2);
+    assert.ok(n<=8);
+    clock.measured(n,n*.4);
+    clock.rendered(1200+i*20);
+  }
+  assert.ok(Math.abs(clock.speed-2)<.01);
+  clock.suspend();
+  assert.equal(clock.speed,null);
+});

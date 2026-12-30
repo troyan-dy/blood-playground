@@ -1,0 +1,65 @@
+namespace pool
+
+test "a double-density pair conserves momentum for unequal parcel masses" {
+    let p = Vec.filled<Parcel>(3, Parcel {})
+    let table = Vec.filled<u32>(SCRATCH, 0)
+    p[0] = Parcel { x: 0.0, radius: 0.006, volume: 0.000001, vx: 0.2 }
+    p[1] = Parcel { x: 0.003, radius: 0.008, volume: 0.000002, vx: -0.1 }
+    p[2] = Parcel { x: 0.5, radius: 0.006, volume: 0.000001, vx: 1.0 }
+    relax(mut p.items.slice_mut(0, 3), 3, mut table.items.slice_mut(0, SCRATCH))
+    assert p[0].vx < 0.2
+    assert (p[0].vx + 2.0 * p[1].vx).abs() < 0.000001
+    assert p[0].neighbours == p[1].neighbours
+    assert p[2].neighbours == 0.0 && p[2].vx == 1.0
+}
+
+test "breakup conserves volume and momentum and keeps the water origin" {
+    let p = Vec.filled<Parcel>(8, Parcel {})
+    let jet = Jet {}
+    let d = Parcel {
+        kind: LIFTED, age: 0.25, radius: 0.008, volume: 0.000002
+        vx: -1.5, vy: 3.2, vz: 0.24
+    }
+    let count = fragment(mut jet, mut p.items.slice_mut(0, 8), 0, d)
+    assert count > 2
+    let amount: f32 = 0.0
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let z: f32 = 0.0
+    for i in 0..count {
+        let q = p[i]
+        assert from_pool(q.kind) && !coherent(q.kind)
+        assert q.radius > 0.0 && q.radius < d.radius
+        amount += q.volume
+        x += q.volume * q.vx
+        y += q.volume * q.vy
+        z += q.volume * q.vz
+    }
+    assert (amount / d.volume - 1.0).abs() < 0.000001
+    assert (x / amount - d.vx).abs() < 0.000001
+    assert (y / amount - d.vy).abs() < 0.000001
+    assert (z / amount - d.vz).abs() < 0.000001
+    assert fragment(mut jet, mut p.items.slice_mut(0, 8), SPRAY_LIMIT, d) == SPRAY_LIMIT
+    d.neighbours = 0.91
+    assert fragment(mut jet, mut p.items.slice_mut(0, 8), 0, d) == 0
+}
+
+test "an upward drop must clear the coping before entering the deck" {
+    let below = Parcel { x: 4.002, y: 0.16, old_x: 3.999, old_y: 0.15, vx: 1.6 }
+    curb(mut below)
+    assert below.x < 4.0 && below.vx < 0.0
+    let above = Parcel { x: 4.002, y: 0.218, old_x: 3.999, old_y: 0.217, vx: 1.6 }
+    curb(mut above)
+    assert above.x > 4.0 && above.vx > 0.0
+}
+
+test "a concentrated corner crest redistributes its excess without losing volume" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    f[CELLS - 1] = 0.52
+    f[0] = -0.67
+    let before = volume(f)
+    break_crests(mut f.items.slice_mut(0, SIZE))
+    assert (volume(f) - before).abs() < 0.0000001
+    assert f[0] >= LOW && f[1] < 0.0
+    assert f[CELLS - 1] <= HIGH && f[CELLS - 2] > 0.0
+}

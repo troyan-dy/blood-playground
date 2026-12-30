@@ -6,6 +6,7 @@ import {execFileSync} from "node:child_process";
 
 const base="https://troyan-dy.github.io/blood-playground/";
 const root="dist/pages";
+const {version}=JSON.parse(await readFile("package.json","utf8"));
 const textures=["cover","alps","dusk","aurora","snow","firs","stone","sky","limestone","teak"];
 for(const dir of ["assets","dist","pool","lab","previews"])await mkdir(join(root,dir),{recursive:true});
 for(const file of ["ride.wasm","pool.wasm","bench.json","favicon.svg",
@@ -52,11 +53,18 @@ for(const [folder,file,image,title,description] of entries){
     '<meta property="og:image" content="'+base+'previews/'+image+'.jpg">',
     '<meta name="twitter:card" content="summary_large_image">'
   ].join("\n  ");
-  const html=(await readFile("web/"+file+".html","utf8"))
+  let html=(await readFile("web/"+file+".html","utf8"))
     .replace('<html lang="ru">','<html lang="ru" data-pages>')
     .replace('<title>',meta+"\n  <title>")
     .replaceAll('href="/','href="./')
     .replaceAll('src="/','src="./');
+  // The AQUA bundle and its Wasm ABI must be refreshed together.
+  if(file==="pool"){
+    html=html.replace("data-pages>",`data-pages data-aqua-version="${version}">`)
+      .replace('src="./dist/pool.js"',`src="./dist/pool.js?v=${version}"`)
+      .replace('href="./style.css"',`href="./style.css?v=${version}"`)
+      .replace("previews/aqua.jpg",`previews/aqua.jpg?v=${version}`);
+  }
   await writeFile(join(root,folder,"index.html"),html);
   await copyFile("docs/"+image+".jpg",join(root,"previews",image+".jpg"));
 }

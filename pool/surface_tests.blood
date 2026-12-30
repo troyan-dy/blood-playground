@@ -1,0 +1,105 @@
+namespace pool
+
+test "collision height samples both cell-centred surfaces up to the walls" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    f[CELLS - 1] = 0.1
+    f[RIPPLE + RC - 1] = -0.003
+    assert (pool_surface(f, 4.0, 2.5) - 0.097).abs() < 0.000001
+    assert (pool_surface(f, 7.0, 3.0) - 0.097).abs() < 0.000001
+    assert pool_surface(f, -4.0, -2.5) == 0.0
+    f[CELLS / 2 + WIDTH / 2] = 0.2
+    f[RIPPLE + RC / 2 + RW / 2] = 0.004
+    assert (pool_surface(f, 0.0, 0.0) - 0.051).abs() < 0.000001
+}
+
+test "a short-wave corner impact creates a local lip without adding water" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    agitate(mut f.items.slice_mut(0, SIZE), 4.0, 2.5, 0.00009, -0.3, 1.0, 7.0)
+    for _ in 0..4 { ripples(mut f.items.slice_mut(0, SIZE), 0.8) }
+    let net: f64 = 0.0
+    let peak: f32 = 0.0
+    for i in 0..RC {
+        net += f[RIPPLE + i].to_f64()
+        peak = peak.max(f[RIPPLE + i])
+    }
+    assert net.abs() < 0.000001
+    assert f[RIPPLE + RC - 1] < -0.0001 && peak > 0.00001
+    assert f[RIPPLE] == 0.0
+    assert f[CELLS - 1] == 0.0
+}
+
+test "air persists after impact, drifts with momentum and dissipates" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    agitate(mut f.items.slice_mut(0, SIZE), 0.0, 0.0, 0.0002, 4.0, 0.0, 8.0)
+    let initial: f32 = 0.0
+    for i in 0..CELLS { initial += f[AIR + i] }
+    for _ in 0..6 { carry_bubbles(mut f.items.slice_mut(0, SIZE)) }
+    let sum: f32 = 0.0
+    let drift: f32 = 0.0
+    for i in 0..CELLS {
+        let a = f[AIR + i]
+        assert a >= 0.0 && a <= 1.0
+        sum += a
+        drift += a * ((i % WIDTH).to_f32() + 0.5 - WIDTH.to_f32() * 0.5)
+    }
+    assert sum > 0.5 * initial && sum < initial
+    assert drift > 0.01 * sum
+}
+
+test "nonbreaking wind stays clear, the same fingertip impulse entrains air" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let center = CELLS / 2 + WIDTH / 2
+    gust(mut f.items.slice_mut(0, SIZE), 0.0, 0.0, 0.27, 0.19)
+    assert f[center] < 0.0 && f[AIR + center] == 0.0
+    poke(mut f.items.slice_mut(0, SIZE), 0.0, 0.0, 0.27, 0.19)
+    assert f[AIR + center] > 0.0
+}
+
+test "independent wakes survive a new impact at the opposite edge" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let b = Ball {}
+    agitate(mut f.items.slice_mut(0, SIZE), -4.0, -2.5, 0.0001, 0.4, 0.7, 7.5)
+    step(mut f.items.slice_mut(0, SIZE), mut b, 1.4, 0.85)
+    let corner = f[RIPPLE]
+    assert corner < 0.0 && f[AIR] > 0.0
+    agitate(mut f.items.slice_mut(0, SIZE), 4.0, 2.5, 0.0001, -0.4, -0.7, 7.5)
+    step(mut f.items.slice_mut(0, SIZE), mut b, 1.4, 0.85)
+    assert f[RIPPLE] < corner
+    assert (f[RIPPLE + RC - 1] - corner).abs() < 0.000001
+    assert f[AIR] > 0.0 && f[AIR + CELLS - 1] > 0.0
+    assert f[AIR + CELLS / 2 + WIDTH / 2] == 0.0
+    assert pool_surface(f, 0.0, 0.0) == 0.0
+}
+
+test "a moving ball entrains air at its waterline but not at the bottom" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let b = Ball { radius: 0.265, y: -1.0, vx: 3.0 }
+    let shoulder = CELLS / 2 + WIDTH / 2 + 6 * WIDTH
+    wake(mut f.items.slice_mut(0, SIZE), b, 0.0)
+    assert f[AIR + shoulder] == 0.0
+    b.y = 0.0
+    wake(mut f.items.slice_mut(0, SIZE), b, 0.0)
+    assert f[AIR + shoulder] > 0.0
+    assert f[AIR + CELLS / 2 + WIDTH / 2] == 0.0
+}
+
+test "a rain ring takes its energy from the drop even beside a wall" {
+    let f = Vec.filled<f32>(SIZE, 0.0)
+    let speed: f32 = 8.0
+    let amount: f32 = 0.00000002
+    for side in 0..2 {
+        let x = 4.0 * side.to_f32()
+        rain_contact(mut f.items.slice_mut(0, SIZE), x, 2.5, speed, amount)
+        let energy: f32 = 0.0
+        let net: f32 = 0.0
+        for i in RV..RV + RC {
+            let velocity = f[i] / DT
+            energy += velocity * velocity
+            net += velocity
+            f[i] = 0.0
+        }
+        let ratio = energy * RDX * RDX / (WAVE_NUMBER * amount * speed * speed)
+        assert (ratio - 0.02).abs() < 0.00001
+        assert net.abs() < 0.00001
+    }
+}

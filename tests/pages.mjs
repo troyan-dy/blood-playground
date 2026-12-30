@@ -59,7 +59,13 @@ async function open(route,mobile=false){
 const snap=(p,id)=>p.screenshot({path:folder+id+".png",fullPage:true});
 try{
   const p=await open("pool/");
+  const {version}=JSON.parse(await readFile("package.json","utf8"));
+  assert.equal(await p.getAttribute("html","data-aqua-version"),version);
   await p.waitForSelector("#pour",{timeout:30000});
+  await p.waitForSelector("#detail:visible");
+  for(const name of ["style.css","dist/pool.js","pool.wasm"]){
+    assert.ok(paths.has(home+name+"?v="+version),"missing versioned "+name);
+  }
   await p.waitForFunction(()=>Number(document.getElementById("fps").textContent)>0);
   assert.equal(await p.textContent("#rateVal"),"0,5×");
   await p.click("#pour");

@@ -22,6 +22,8 @@ const shapes = {
   enter:'<path d="M20 5v10H4m5 5-5-5 5-5"/>',
   flag:'<path d="M5 22V3m0 1c5-4 9 4 15 0v10c-6 4-10-4-15 0"/>',
   camera:'<rect x="2" y="6" width="20" height="15" rx="3"/><path d="m7 6 2-3h6l2 3"/><circle cx="12" cy="13" r="4"/>',
+  zoomIn:'<circle cx="10" cy="10" r="7"/><path d="M15 15l6 6M7 10h6M10 7v6"/>',
+  zoomOut:'<circle cx="10" cy="10" r="7"/><path d="M15 15l6 6M7 10h6"/>',
   pause:'<path stroke-width="4" d="M8 5v14m8-14v14"/>',
   play:'<path d="M6 4v16l14-8z" fill="currentColor" stroke="none"/>',
   close:'<path d="m5 5 14 14m0-14L5 19"/>',
@@ -135,7 +137,7 @@ function sourcePanel(page){
   const explanation={
     game:"Компилятор Blood собрал физику в ride.wasm. На каждом шаге firn_step меняет состояние райдера. Те же функции рельефа строят трассу в WebGL.",
     lab:"Нативный сервер Blood слушает порт 8787. Пакет http разбирает запрос и находит маршрут, после чего Site.handle формирует ответ.",
-    pool:"Модуль pool.wasm обновляет высоту и скорость воды 180 раз в секунду симуляции. WebGL читает поле высот из той же памяти и рассчитывает преломление света."
+    pool:"Blood рассчитывает движение и столкновения частиц, волны, пену и сток по доскам. WebGL читает эти данные из памяти pool.wasm, восстанавливает поверхность струи и рассчитывает свет."
   };
   const button=document.createElement("button");
   button.className="ico view-code";
